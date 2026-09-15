@@ -28,6 +28,12 @@ pub fn run_command(
 ) -> std::io::Result<CommandOutput> {
     let mut command = Command::new(&plan.program);
     command.args(&plan.args);
+    if let Some(spar_command::WorkingDirectory::Path(path)) = &plan.cwd {
+        command.current_dir(path);
+    }
+    for spar_command::EnvironmentOverride { key, value } in &plan.env {
+        command.env(key, value);
+    }
     command.stdin(Stdio::inherit());
     command.stdout(if options.capture_stdout {
         Stdio::piped()
@@ -123,6 +129,47 @@ mod tests {
             &ExecutionOptions::default(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn run_command_honors_cwd_override() {
+        let dir = std::env::temp_dir().join(format!("spar-process-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plan = bare("pwd", &[]);
+        plan.cwd = Some(spar_command::WorkingDirectory::Path(
+            dir.to_string_lossy().into_owned(),
+        ));
+        let mut options = ExecutionOptions::default();
+        options.capture_stdout = true;
+        let out = run_command(&plan, &options).unwrap();
+        let printed = String::from_utf8(out.stdout.unwrap()).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(printed.trim()).unwrap(),
+            std::fs::canonicalize(&dir).unwrap()
+        );
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn run_command_applies_env_override_without_dropping_inherited_vars() {
+        std::env::set_var("SPAR_PROCESS_TEST_INHERITED", "inherited-value");
+        let mut plan = bare(
+            "sh",
+            &[
+                "-c",
+                "printf '%s|%s' \"$SPAR_PROCESS_TEST_INHERITED\" \"$SPAR_PROCESS_TEST_OVERRIDE\"",
+            ],
+        );
+        plan.env = vec![spar_command::EnvironmentOverride {
+            key: "SPAR_PROCESS_TEST_OVERRIDE".into(),
+            value: "override-value".into(),
+        }];
+        let mut options = ExecutionOptions::default();
+        options.capture_stdout = true;
+        let out = run_command(&plan, &options).unwrap();
+        let printed = String::from_utf8(out.stdout.unwrap()).unwrap();
+        assert_eq!(printed, "inherited-value|override-value");
+        std::env::remove_var("SPAR_PROCESS_TEST_INHERITED");
     }
 
     #[test]
