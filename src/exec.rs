@@ -72,8 +72,12 @@ pub fn run_command(
             success: output.status.success(),
             code: output.status.code(),
         },
-        stdout: options.capture_stdout.then_some(output.stdout),
-        stderr: options.capture_stderr.then_some(output.stderr),
+        // Capture only actually happened if `resolve_redirection` chose
+        // `Stdio::piped()` for that stream — its `None` arm — i.e. no
+        // explicit redirect preempted it. An explicit redirect must never
+        // report a (misleadingly empty) captured buffer.
+        stdout: (plan.stdout.is_none() && options.capture_stdout).then_some(output.stdout),
+        stderr: (plan.stderr.is_none() && options.capture_stderr).then_some(output.stderr),
     })
 }
 
@@ -147,6 +151,28 @@ mod tests {
             &ExecutionOptions::default(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn explicit_stdout_redirect_wins_over_capture_request() {
+        let path = temp_path("explicit-wins.log");
+        let mut plan = bare("echo", &["to-file-not-buffer"]);
+        plan.stdout = Some(spar_command::Redirection::File {
+            path: path.to_string_lossy().into_owned(),
+            mode: spar_command::RedirectMode::Truncate,
+        });
+        let mut options = ExecutionOptions::default();
+        options.capture_stdout = true;
+        let out = run_command(&plan, &options).unwrap();
+        assert!(
+            out.stdout.is_none(),
+            "capture must not apply when an explicit redirect is set"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "to-file-not-buffer\n"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
