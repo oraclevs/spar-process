@@ -38,6 +38,8 @@ enum StreamSource {
     InheritFd(std::os::fd::RawFd),
 }
 
+type ResolvedStdioPair = (Stdio, Stdio, Option<(bool, std::fs::File)>);
+
 fn open_source(redirection: &spar_command::Redirection) -> std::io::Result<StreamSource> {
     match redirection {
         spar_command::Redirection::File { path, mode } => {
@@ -122,7 +124,7 @@ fn resolve_stdio_pair(
     stderr_redir: &Option<spar_command::Redirection>,
     capture_stdout: bool,
     capture_stderr: bool,
-) -> std::io::Result<(Stdio, Stdio, Option<(bool, std::fs::File)>)> {
+) -> std::io::Result<ResolvedStdioPair> {
     use spar_command::Redirection;
     use std::os::fd::FromRawFd;
 
@@ -298,6 +300,122 @@ pub fn run_command(
         status: ExitStatus {
             success: output.status.success(),
             code: output.status.code(),
+        },
+        stdout,
+        stderr,
+    })
+}
+
+pub fn run_pipeline(
+    plan: &spar_command::PipelinePlan,
+    options: &ExecutionOptions,
+) -> std::io::Result<CommandOutput> {
+    if plan.commands.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pipeline must contain at least one command",
+        ));
+    }
+
+    let last_index = plan.commands.len() - 1;
+    let mut children = Vec::with_capacity(plan.commands.len());
+    let mut next_stdin = None;
+    let mut final_manual_capture = None;
+
+    for (index, command_plan) in plan.commands.iter().enumerate() {
+        let is_last = index == last_index;
+        let mut command = Command::new(&command_plan.program);
+        command.args(&command_plan.args);
+        if let Some(spar_command::WorkingDirectory::Path(path)) = &command_plan.cwd {
+            command.current_dir(path);
+        }
+        for spar_command::EnvironmentOverride { key, value } in &command_plan.env {
+            command.env(key, value);
+        }
+
+        if let Some(stdin) = next_stdin.take() {
+            command.stdin(stdin);
+        } else {
+            command.stdin(resolve_redirection(&command_plan.stdin, false)?);
+        }
+
+        let (stdout_stdio, stderr_stdio, manual_capture) = if is_last {
+            resolve_stdio_pair(
+                &command_plan.stdout,
+                &command_plan.stderr,
+                options.capture_stdout,
+                options.capture_stderr,
+            )?
+        } else {
+            // An intermediate stage's stdout is always the pipeline feed.
+            // Resolving it as a capture gives us a standard pipe normally,
+            // and a shared manual pipe when stderr is `DuplicateFd(1)`.
+            resolve_stdio_pair(&None, &command_plan.stderr, true, false)?
+        };
+        command.stdout(stdout_stdio);
+        command.stderr(stderr_stdio);
+
+        let mut child = command.spawn()?;
+        // As in `run_command`, a manually-created pipe remains open while
+        // its configured `Command` owns a copy of the write end.
+        drop(command);
+
+        if is_last {
+            final_manual_capture = manual_capture;
+        } else {
+            next_stdin = match manual_capture {
+                Some((true, read_end)) => Some(Stdio::from(read_end)),
+                Some((false, _)) => unreachable!("an intermediate stderr is never captured"),
+                None => Some(Stdio::from(child.stdout.take().ok_or_else(|| {
+                    std::io::Error::other("intermediate pipeline stdout was not piped")
+                })?)),
+            };
+        }
+        children.push(child);
+    }
+
+    // Drain the final stage before waiting on upstream stages so a large
+    // captured output cannot fill its pipe and stall the entire pipeline.
+    let manual_bytes = match final_manual_capture {
+        Some((is_stdout, mut read_end)) => {
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut read_end, &mut buf)?;
+            Some((is_stdout, buf))
+        }
+        None => None,
+    };
+
+    let final_child = children.pop().expect("non-empty pipeline checked above");
+    let final_output = final_child.wait_with_output()?;
+    let mut statuses = Vec::with_capacity(plan.commands.len());
+    for mut child in children {
+        statuses.push(child.wait()?);
+    }
+    statuses.push(final_output.status);
+
+    let success = statuses.iter().all(std::process::ExitStatus::success);
+    let status_for_code = if success {
+        statuses.last()
+    } else {
+        statuses.iter().rev().find(|status| !status.success())
+    }
+    .expect("non-empty pipeline has at least one status");
+
+    let last_plan = &plan.commands[last_index];
+    let mut stdout =
+        (last_plan.stdout.is_none() && options.capture_stdout).then_some(final_output.stdout);
+    let mut stderr =
+        (last_plan.stderr.is_none() && options.capture_stderr).then_some(final_output.stderr);
+    match manual_bytes {
+        Some((true, bytes)) => stdout = Some(bytes),
+        Some((false, bytes)) => stderr = Some(bytes),
+        None => {}
+    }
+
+    Ok(CommandOutput {
+        status: ExitStatus {
+            success,
+            code: status_for_code.code(),
         },
         stdout,
         stderr,
@@ -523,6 +641,48 @@ mod tests {
         let printed = String::from_utf8(out.stdout.unwrap()).unwrap();
         assert_eq!(printed, "inherited-value|override-value");
         std::env::remove_var("SPAR_PROCESS_TEST_INHERITED");
+    }
+
+    #[test]
+    fn pipeline_data_flows_through_every_stage() {
+        let pipeline = spar_command::PipelinePlan {
+            commands: vec![bare("printf", &["a\\nb\\nc\\n"]), bare("grep", &["b"])],
+        };
+        let mut options = ExecutionOptions::default();
+        options.capture_stdout = true;
+        let out = run_pipeline(&pipeline, &options).unwrap();
+        assert_eq!(String::from_utf8(out.stdout.unwrap()).unwrap(), "b\n");
+        assert!(out.status.success);
+    }
+
+    #[test]
+    fn pipeline_status_is_pipefail_style_not_just_last_command() {
+        // middle command fails; last command (cat, reading nothing) still
+        // succeeds — overall pipeline status must reflect the middle failure.
+        let pipeline = spar_command::PipelinePlan {
+            commands: vec![bare("true", &[]), bare("false", &[]), bare("cat", &[])],
+        };
+        let out = run_pipeline(&pipeline, &ExecutionOptions::default()).unwrap();
+        assert!(
+            !out.status.success,
+            "pipefail: any stage failing must fail the whole pipeline"
+        );
+    }
+
+    #[test]
+    fn pipeline_of_one_command_behaves_like_run_command() {
+        let pipeline = spar_command::PipelinePlan {
+            commands: vec![bare("true", &[])],
+        };
+        let out = run_pipeline(&pipeline, &ExecutionOptions::default()).unwrap();
+        assert!(out.status.success);
+    }
+
+    #[test]
+    fn pipeline_with_no_commands_is_a_clear_error() {
+        let pipeline = spar_command::PipelinePlan { commands: vec![] };
+        let result = run_pipeline(&pipeline, &ExecutionOptions::default());
+        assert!(result.is_err());
     }
 
     #[test]
