@@ -20,9 +20,110 @@ pub struct CommandOutput {
     pub stderr: Option<Vec<u8>>,
 }
 
+use std::process::{Command, Stdio};
+
+pub fn run_command(
+    plan: &spar_command::CommandPlan,
+    options: &ExecutionOptions,
+) -> std::io::Result<CommandOutput> {
+    let mut command = Command::new(&plan.program);
+    command.args(&plan.args);
+    command.stdin(Stdio::inherit());
+    command.stdout(if options.capture_stdout {
+        Stdio::piped()
+    } else {
+        Stdio::inherit()
+    });
+    command.stderr(if options.capture_stderr {
+        Stdio::piped()
+    } else {
+        Stdio::inherit()
+    });
+
+    let child = command.spawn()?;
+    let output = child.wait_with_output()?;
+
+    Ok(CommandOutput {
+        status: ExitStatus {
+            success: output.status.success(),
+            code: output.status.code(),
+        },
+        stdout: options.capture_stdout.then_some(output.stdout),
+        stderr: options.capture_stderr.then_some(output.stderr),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bare(program: &str, args: &[&str]) -> spar_command::CommandPlan {
+        spar_command::CommandPlan {
+            program: program.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            env: vec![],
+            cwd: None,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    #[test]
+    fn run_command_true_succeeds() {
+        let out = run_command(&bare("true", &[]), &ExecutionOptions::default()).unwrap();
+        assert!(out.status.success);
+        assert_eq!(out.status.code, Some(0));
+    }
+
+    #[test]
+    fn run_command_false_fails() {
+        let out = run_command(&bare("false", &[]), &ExecutionOptions::default()).unwrap();
+        assert!(!out.status.success);
+        assert_eq!(out.status.code, Some(1));
+    }
+
+    #[test]
+    fn run_command_preserves_argv_boundaries() {
+        let out = run_command(
+            &bare(
+                "sh",
+                &[
+                    "-c",
+                    "test \"$1\" = \"my important file.txt\"",
+                    "_",
+                    "my important file.txt",
+                ],
+            ),
+            &ExecutionOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            out.status.success,
+            "argv element with a space must stay intact"
+        );
+    }
+
+    #[test]
+    fn run_command_resolves_via_path() {
+        let out = run_command(&bare("echo", &["hi"]), &ExecutionOptions::default()).unwrap();
+        assert!(out.status.success);
+    }
+
+    #[test]
+    fn run_command_explicit_path_bypasses_path_search() {
+        let out = run_command(&bare("/bin/true", &[]), &ExecutionOptions::default()).unwrap();
+        assert!(out.status.success);
+    }
+
+    #[test]
+    fn run_command_unknown_program_is_an_error_not_a_panic() {
+        let result = run_command(
+            &bare("definitely-not-a-real-command-xyz", &[]),
+            &ExecutionOptions::default(),
+        );
+        assert!(result.is_err());
+    }
 
     #[test]
     fn exit_status_success_and_code_are_independent_fields() {
