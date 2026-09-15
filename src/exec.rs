@@ -22,6 +22,32 @@ pub struct CommandOutput {
 
 use std::process::{Command, Stdio};
 
+fn resolve_redirection(
+    redirection: &Option<spar_command::Redirection>,
+    capture: bool,
+) -> std::io::Result<Stdio> {
+    match redirection {
+        Some(spar_command::Redirection::File { path, mode }) => {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(matches!(mode, spar_command::RedirectMode::Truncate))
+                .append(matches!(mode, spar_command::RedirectMode::Append))
+                .open(path)?;
+            Ok(Stdio::from(file))
+        }
+        Some(spar_command::Redirection::DuplicateFd(_)) => {
+            // Task 7.
+            unimplemented!("DuplicateFd resolved separately — see Task 7")
+        }
+        None => Ok(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        }),
+    }
+}
+
 pub fn run_command(
     plan: &spar_command::CommandPlan,
     options: &ExecutionOptions,
@@ -35,16 +61,8 @@ pub fn run_command(
         command.env(key, value);
     }
     command.stdin(Stdio::inherit());
-    command.stdout(if options.capture_stdout {
-        Stdio::piped()
-    } else {
-        Stdio::inherit()
-    });
-    command.stderr(if options.capture_stderr {
-        Stdio::piped()
-    } else {
-        Stdio::inherit()
-    });
+    command.stdout(resolve_redirection(&plan.stdout, options.capture_stdout)?);
+    command.stderr(resolve_redirection(&plan.stderr, options.capture_stderr)?);
 
     let child = command.spawn()?;
     let output = child.wait_with_output()?;
@@ -129,6 +147,56 @@ mod tests {
             &ExecutionOptions::default(),
         );
         assert!(result.is_err());
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("spar-process-{}-{}", std::process::id(), name))
+    }
+
+    #[test]
+    fn run_command_stdout_truncate_redirect_creates_and_overwrites() {
+        let path = temp_path("truncate.log");
+        std::fs::write(&path, b"stale content\n").unwrap();
+        let mut plan = bare("echo", &["fresh"]);
+        plan.stdout = Some(spar_command::Redirection::File {
+            path: path.to_string_lossy().into_owned(),
+            mode: spar_command::RedirectMode::Truncate,
+        });
+        run_command(&plan, &ExecutionOptions::default()).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents, "fresh\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn run_command_stdout_append_redirect_preserves_prior_content() {
+        let path = temp_path("append.log");
+        std::fs::write(&path, b"first\n").unwrap();
+        let mut plan = bare("echo", &["second"]);
+        plan.stdout = Some(spar_command::Redirection::File {
+            path: path.to_string_lossy().into_owned(),
+            mode: spar_command::RedirectMode::Append,
+        });
+        run_command(&plan, &ExecutionOptions::default()).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents, "first\nsecond\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn run_command_stderr_redirect_is_independent_of_stdout() {
+        let path = temp_path("stderr.log");
+        let mut plan = bare("sh", &["-c", "echo out; echo err 1>&2"]);
+        plan.stderr = Some(spar_command::Redirection::File {
+            path: path.to_string_lossy().into_owned(),
+            mode: spar_command::RedirectMode::Truncate,
+        });
+        let mut options = ExecutionOptions::default();
+        options.capture_stdout = true;
+        let out = run_command(&plan, &options).unwrap();
+        assert_eq!(String::from_utf8(out.stdout.unwrap()).unwrap(), "out\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "err\n");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
