@@ -22,23 +22,202 @@ pub struct CommandOutput {
 
 use std::process::{Command, Stdio};
 
-fn resolve_redirection(
-    redirection: &Option<spar_command::Redirection>,
-    capture: bool,
-) -> std::io::Result<Stdio> {
+/// A stream's real source when it's neither a not-yet-existing captured
+/// pipe nor a `DuplicateFd` reference to the *other* stream — either an
+/// open file (a `>`/`>>` redirect) or the current process's own fd 1/2
+/// (inherited/terminal). Resolving to this shared representation, rather
+/// than jumping straight to a `Stdio`, is what lets `DuplicateFd` on the
+/// sibling stream reuse the exact same file (same offset, via
+/// `try_clone`) or the exact same open-file-description (via `dup`)
+/// instead of re-opening the path a second time — which for a `Truncate`
+/// redirect would silently wipe out whatever the first stream had already
+/// written.
+enum StreamSource {
+    File(std::fs::File),
+    #[cfg(unix)]
+    InheritFd(std::os::fd::RawFd),
+}
+
+fn open_source(redirection: &spar_command::Redirection) -> std::io::Result<StreamSource> {
     match redirection {
-        Some(spar_command::Redirection::File { path, mode }) => {
+        spar_command::Redirection::File { path, mode } => {
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(matches!(mode, spar_command::RedirectMode::Truncate))
                 .append(matches!(mode, spar_command::RedirectMode::Append))
                 .open(path)?;
+            Ok(StreamSource::File(file))
+        }
+        spar_command::Redirection::DuplicateFd(_) => {
+            unreachable!("DuplicateFd has no source of its own — callers never open() it")
+        }
+    }
+}
+
+#[cfg(unix)]
+fn stdio_from_source(source: &StreamSource) -> std::io::Result<Stdio> {
+    use std::os::fd::FromRawFd;
+    match source {
+        StreamSource::File(file) => Ok(Stdio::from(file.try_clone()?)),
+        StreamSource::InheritFd(fd) => {
+            let duped = dup_raw_fd(*fd)?;
+            Ok(unsafe { Stdio::from_raw_fd(duped) })
+        }
+    }
+}
+
+#[cfg(unix)]
+fn dup_raw_fd(fd: std::os::fd::RawFd) -> std::io::Result<std::os::fd::RawFd> {
+    let duped = unsafe { libc::dup(fd) };
+    if duped < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(duped)
+    }
+}
+
+#[cfg(unix)]
+fn unsupported_duplicate_fd(target: u32) -> std::io::Error {
+    std::io::Error::other(format!(
+        "unsupported DuplicateFd({target}) — only DuplicateFd(1) on stderr \
+         (\"2>&1\") and DuplicateFd(2) on stdout (\"1>&2\") are supported"
+    ))
+}
+
+/// Creates a pipe this process manages by hand (rather than
+/// `Stdio::piped()`, whose read end std only wires up to
+/// `Child::stdout`/`stderr` for its *own* internally-created pipes) — used
+/// only when a captured stream must also be shared with its sibling via
+/// `DuplicateFd` before the child exists. Returns the parent-side read
+/// end and the raw write-end fd to duplicate for each of the two streams
+/// that will share it.
+#[cfg(unix)]
+fn make_shared_pipe() -> std::io::Result<(std::fs::File, std::os::fd::RawFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let [read_fd, write_fd] = fds;
+    let read_end = unsafe { std::fs::File::from_raw_fd(read_fd) };
+    Ok((read_end, write_fd))
+}
+
+#[cfg(unix)]
+fn close_raw_fd(fd: std::os::fd::RawFd) {
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+/// Resolves both streams together (see `StreamSource`'s doc comment for
+/// why they can't be resolved independently). Returns the two `Stdio` to
+/// hand to `Command`, plus — only when a captured stream had to be shared
+/// via a hand-built pipe — `(is_stdout, read_end)` naming which of
+/// `CommandOutput`'s slots the drained bytes belong to.
+#[cfg(unix)]
+fn resolve_stdio_pair(
+    stdout_redir: &Option<spar_command::Redirection>,
+    stderr_redir: &Option<spar_command::Redirection>,
+    capture_stdout: bool,
+    capture_stderr: bool,
+) -> std::io::Result<(Stdio, Stdio, Option<(bool, std::fs::File)>)> {
+    use spar_command::Redirection;
+    use std::os::fd::FromRawFd;
+
+    // Manual-pipe cases: a captured, unredirected stream shared with its
+    // sibling via DuplicateFd — `Stdio::piped()` has no fd to duplicate
+    // before the child exists, so build the pipe by hand.
+    if stdout_redir.is_none()
+        && capture_stdout
+        && matches!(stderr_redir, Some(Redirection::DuplicateFd(1)))
+    {
+        let (read_end, write_fd) = make_shared_pipe()?;
+        let stdout_stdio = unsafe { Stdio::from_raw_fd(dup_raw_fd(write_fd)?) };
+        let stderr_stdio = unsafe { Stdio::from_raw_fd(dup_raw_fd(write_fd)?) };
+        close_raw_fd(write_fd);
+        return Ok((stdout_stdio, stderr_stdio, Some((true, read_end))));
+    }
+    if stderr_redir.is_none()
+        && capture_stderr
+        && matches!(stdout_redir, Some(Redirection::DuplicateFd(2)))
+    {
+        let (read_end, write_fd) = make_shared_pipe()?;
+        let stderr_stdio = unsafe { Stdio::from_raw_fd(dup_raw_fd(write_fd)?) };
+        let stdout_stdio = unsafe { Stdio::from_raw_fd(dup_raw_fd(write_fd)?) };
+        close_raw_fd(write_fd);
+        return Ok((stdout_stdio, stderr_stdio, Some((false, read_end))));
+    }
+
+    // No manual pipe needed. Resolve whichever stream isn't a
+    // `DuplicateFd` into a real `StreamSource` first, so the other one
+    // (if it *is* a `DuplicateFd`) can share that exact source.
+    match (stdout_redir, stderr_redir) {
+        (Some(Redirection::DuplicateFd(_)), Some(Redirection::DuplicateFd(_))) => Err(
+            std::io::Error::other("stdout and stderr cannot both duplicate each other"),
+        ),
+        (own, Some(Redirection::DuplicateFd(target))) => {
+            let stdout_source = match own {
+                Some(r @ Redirection::File { .. }) => open_source(r)?,
+                None => {
+                    use std::os::fd::AsRawFd;
+                    StreamSource::InheritFd(std::io::stdout().as_raw_fd())
+                }
+                Some(Redirection::DuplicateFd(_)) => unreachable!("handled above"),
+            };
+            if *target != 1 {
+                return Err(unsupported_duplicate_fd(*target));
+            }
+            let stdout_stdio = if capture_stdout {
+                Stdio::piped()
+            } else {
+                stdio_from_source(&stdout_source)?
+            };
+            let stderr_stdio = stdio_from_source(&stdout_source)?;
+            Ok((stdout_stdio, stderr_stdio, None))
+        }
+        (Some(Redirection::DuplicateFd(target)), own) => {
+            let stderr_source = match own {
+                Some(r @ Redirection::File { .. }) => open_source(r)?,
+                None => {
+                    use std::os::fd::AsRawFd;
+                    StreamSource::InheritFd(std::io::stderr().as_raw_fd())
+                }
+                Some(Redirection::DuplicateFd(_)) => unreachable!("handled above"),
+            };
+            if *target != 2 {
+                return Err(unsupported_duplicate_fd(*target));
+            }
+            let stderr_stdio = if capture_stderr {
+                Stdio::piped()
+            } else {
+                stdio_from_source(&stderr_source)?
+            };
+            let stdout_stdio = stdio_from_source(&stderr_source)?;
+            Ok((stdout_stdio, stderr_stdio, None))
+        }
+        (stdout_redir, stderr_redir) => {
+            let stdout_stdio = resolve_redirection(stdout_redir, capture_stdout)?;
+            let stderr_stdio = resolve_redirection(stderr_redir, capture_stderr)?;
+            Ok((stdout_stdio, stderr_stdio, None))
+        }
+    }
+}
+
+fn resolve_redirection(
+    redirection: &Option<spar_command::Redirection>,
+    capture: bool,
+) -> std::io::Result<Stdio> {
+    match redirection {
+        Some(r @ spar_command::Redirection::File { .. }) => {
+            let StreamSource::File(file) = open_source(r)? else {
+                unreachable!()
+            };
             Ok(Stdio::from(file))
         }
-        Some(spar_command::Redirection::DuplicateFd(_)) => {
-            // Task 7.
-            unimplemented!("DuplicateFd resolved separately — see Task 7")
+        Some(spar_command::Redirection::DuplicateFd(target)) => {
+            Err(unsupported_duplicate_fd(*target))
         }
         None => Ok(if capture {
             Stdio::piped()
@@ -61,23 +240,67 @@ pub fn run_command(
         command.env(key, value);
     }
     command.stdin(Stdio::inherit());
-    command.stdout(resolve_redirection(&plan.stdout, options.capture_stdout)?);
-    command.stderr(resolve_redirection(&plan.stderr, options.capture_stderr)?);
+
+    let (stdout_stdio, stderr_stdio, manual_capture) = resolve_stdio_pair(
+        &plan.stdout,
+        &plan.stderr,
+        options.capture_stdout,
+        options.capture_stderr,
+    )?;
+    command.stdout(stdout_stdio);
+    command.stderr(stderr_stdio);
 
     let child = command.spawn()?;
+    // `Command` retains ownership of the `Stdio` it was configured with —
+    // including the manual-pipe write-end duplicates handed to the child
+    // above — for as long as `command` itself is alive. If we don't drop
+    // it now, the parent process still nominally holds those fds open
+    // (even though they were already dup2'd into the child), so the pipe
+    // never reaches EOF and the read below deadlocks forever. Regular
+    // `Stdio::piped()` doesn't have this problem (std manages that pair
+    // itself, closing its own copy of the fd it gave away as part of
+    // `spawn()`), but a raw fd we constructed by hand is our own to close.
+    drop(command);
+
+    // Drain the manual pipe's read end before waiting: reading to EOF
+    // naturally blocks until every write-end copy (the child's, via
+    // dup2'd fds closed on exit) is gone, which only happens once the
+    // child has finished producing output — reading first (rather than
+    // `wait()`-then-read) avoids deadlocking if the child writes more
+    // than the pipe buffer holds before the parent starts reading.
+    let manual_bytes = match manual_capture {
+        Some((is_stdout, mut read_end)) => {
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut read_end, &mut buf)?;
+            Some((is_stdout, buf))
+        }
+        None => None,
+    };
+
+    // Safe to call unconditionally: when a stream's `Stdio` was a plain
+    // `Stdio::piped()` (capture with no `DuplicateFd` involved),
+    // `wait_with_output` reads it as usual; when a stream went through
+    // the manual-pipe path above, its `Stdio` was a raw fd rather than
+    // `Stdio::piped()`, so `Child::stdout`/`stderr` are already `None`
+    // and this just waits.
     let output = child.wait_with_output()?;
+
+    let mut stdout = (plan.stdout.is_none() && options.capture_stdout).then_some(output.stdout);
+    let mut stderr = (plan.stderr.is_none() && options.capture_stderr).then_some(output.stderr);
+
+    match manual_bytes {
+        Some((true, bytes)) => stdout = Some(bytes),
+        Some((false, bytes)) => stderr = Some(bytes),
+        None => {}
+    }
 
     Ok(CommandOutput {
         status: ExitStatus {
             success: output.status.success(),
             code: output.status.code(),
         },
-        // Capture only actually happened if `resolve_redirection` chose
-        // `Stdio::piped()` for that stream — its `None` arm — i.e. no
-        // explicit redirect preempted it. An explicit redirect must never
-        // report a (misleadingly empty) captured buffer.
-        stdout: (plan.stdout.is_none() && options.capture_stdout).then_some(output.stdout),
-        stderr: (plan.stderr.is_none() && options.capture_stderr).then_some(output.stderr),
+        stdout,
+        stderr,
     })
 }
 
@@ -223,6 +446,42 @@ mod tests {
         assert_eq!(String::from_utf8(out.stdout.unwrap()).unwrap(), "out\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "err\n");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stderr_duplicate_fd_one_merges_into_stdout_capture() {
+        let mut plan = bare("sh", &["-c", "echo out; echo err 1>&2"]);
+        plan.stderr = Some(spar_command::Redirection::DuplicateFd(1));
+        let mut options = ExecutionOptions::default();
+        options.capture_stdout = true;
+        let out = run_command(&plan, &options).unwrap();
+        let combined = String::from_utf8(out.stdout.unwrap()).unwrap();
+        assert!(combined.contains("out"));
+        assert!(combined.contains("err"));
+    }
+
+    #[test]
+    fn stderr_duplicate_fd_one_merges_into_stdout_file_redirect() {
+        let path = temp_path("merged.log");
+        let mut plan = bare("sh", &["-c", "echo out; echo err 1>&2"]);
+        plan.stdout = Some(spar_command::Redirection::File {
+            path: path.to_string_lossy().into_owned(),
+            mode: spar_command::RedirectMode::Truncate,
+        });
+        plan.stderr = Some(spar_command::Redirection::DuplicateFd(1));
+        run_command(&plan, &ExecutionOptions::default()).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("out"));
+        assert!(contents.contains("err"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unsupported_duplicate_fd_target_is_a_clear_error() {
+        let mut plan = bare("true", &[]);
+        plan.stderr = Some(spar_command::Redirection::DuplicateFd(99));
+        let result = run_command(&plan, &ExecutionOptions::default());
+        assert!(result.is_err());
     }
 
     #[test]
