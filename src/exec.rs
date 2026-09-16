@@ -39,6 +39,10 @@ pub trait StepExecutor {
         &mut self,
         pipeline: &spar_command::PipelinePlan,
     ) -> Result<ExitStatus, Self::Error>;
+
+    fn should_stop(&self) -> bool {
+        false
+    }
 }
 
 pub fn run_plan<E: StepExecutor>(
@@ -68,6 +72,9 @@ pub fn run_plan<E: StepExecutor>(
             success: status.success,
             exit_code: status.code.unwrap_or(if status.success { 0 } else { 1 }),
         };
+        if executor.should_stop() {
+            break;
+        }
     }
 
     Ok(outcome)
@@ -1026,5 +1033,55 @@ mod tests {
         assert_eq!(executor.commands, ["first"]);
         assert_eq!(outcome.exit_code, 9);
         assert!(!outcome.success);
+    }
+
+    struct StoppingExecutor {
+        commands: Vec<String>,
+        stop: bool,
+    }
+
+    impl StepExecutor for StoppingExecutor {
+        type Error = std::convert::Infallible;
+
+        fn run_command(
+            &mut self,
+            command: &spar_command::CommandPlan,
+        ) -> Result<ExitStatus, Self::Error> {
+            self.commands.push(command.program.clone());
+            self.stop = command.program == "exit";
+            Ok(succeeded())
+        }
+
+        fn run_pipeline(
+            &mut self,
+            _pipeline: &spar_command::PipelinePlan,
+        ) -> Result<ExitStatus, Self::Error> {
+            Ok(succeeded())
+        }
+
+        fn should_stop(&self) -> bool {
+            self.stop
+        }
+    }
+
+    #[test]
+    fn run_plan_stops_when_executor_requests_control_flow_stop() {
+        use spar_command::{Join, ShellPlan};
+
+        let plan = ShellPlan {
+            steps: vec![
+                (Join::Always, command_step("exit")),
+                (Join::OnSuccess, command_step("must-not-run")),
+            ],
+        };
+        let mut executor = StoppingExecutor {
+            commands: vec![],
+            stop: false,
+        };
+
+        let outcome = run_plan(&plan, &mut executor).unwrap();
+
+        assert_eq!(executor.commands, ["exit"]);
+        assert!(outcome.success);
     }
 }
