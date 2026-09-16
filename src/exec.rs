@@ -11,6 +11,7 @@ pub struct ExitStatus {
 pub struct ExecutionOptions {
     pub capture_stdout: bool,
     pub capture_stderr: bool,
+    pub environment: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +310,41 @@ fn resolve_redirection(
     }
 }
 
+fn resolve_stdin(redirection: &Option<spar_command::Redirection>) -> std::io::Result<Stdio> {
+    match redirection {
+        Some(spar_command::Redirection::File {
+            path,
+            mode: spar_command::RedirectMode::Truncate,
+        }) => std::fs::File::open(path).map(Stdio::from),
+        Some(spar_command::Redirection::File {
+            mode: spar_command::RedirectMode::Append,
+            ..
+        }) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "append mode is not valid for stdin redirection",
+        )),
+        Some(spar_command::Redirection::DuplicateFd(target)) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unsupported stdin DuplicateFd({target})"),
+        )),
+        None => Ok(Stdio::inherit()),
+    }
+}
+
+fn apply_environment(
+    command: &mut Command,
+    plan: &spar_command::CommandPlan,
+    options: &ExecutionOptions,
+) {
+    if let Some(environment) = &options.environment {
+        command.env_clear();
+        command.envs(environment.iter().map(|(key, value)| (key, value)));
+    }
+    for spar_command::EnvironmentOverride { key, value } in &plan.env {
+        command.env(key, value);
+    }
+}
+
 pub fn run_command(
     plan: &spar_command::CommandPlan,
     options: &ExecutionOptions,
@@ -318,10 +354,8 @@ pub fn run_command(
     if let Some(spar_command::WorkingDirectory::Path(path)) = &plan.cwd {
         command.current_dir(path);
     }
-    for spar_command::EnvironmentOverride { key, value } in &plan.env {
-        command.env(key, value);
-    }
-    command.stdin(Stdio::inherit());
+    apply_environment(&mut command, plan, options);
+    command.stdin(resolve_stdin(&plan.stdin)?);
 
     let (stdout_stdio, stderr_stdio, manual_capture) = resolve_stdio_pair(
         &plan.stdout,
@@ -409,14 +443,12 @@ pub fn run_pipeline(
         if let Some(spar_command::WorkingDirectory::Path(path)) = &command_plan.cwd {
             command.current_dir(path);
         }
-        for spar_command::EnvironmentOverride { key, value } in &command_plan.env {
-            command.env(key, value);
-        }
+        apply_environment(&mut command, command_plan, options);
 
         if let Some(stdin) = next_stdin.take() {
             command.stdin(stdin);
         } else {
-            command.stdin(resolve_redirection(&command_plan.stdin, false)?);
+            command.stdin(resolve_stdin(&command_plan.stdin)?);
         }
 
         let (stdout_stdio, stderr_stdio, manual_capture) = if is_last {
@@ -734,6 +766,50 @@ mod tests {
     }
 
     #[test]
+    fn explicit_environment_replaces_parent_then_command_override_wins() {
+        let mut plan = bare("/usr/bin/env", &[]);
+        plan.env.push(spar_command::EnvironmentOverride {
+            key: "KEEP".into(),
+            value: "override".into(),
+        });
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            environment: Some(vec![
+                ("KEEP".into(), "base".into()),
+                ("ONLY".into(), "yes".into()),
+            ]),
+            ..ExecutionOptions::default()
+        };
+
+        let output = run_command(&plan, &options).unwrap();
+        let text = String::from_utf8(output.stdout.unwrap()).unwrap();
+
+        assert!(text.lines().any(|line| line == "KEEP=override"));
+        assert!(text.lines().any(|line| line == "ONLY=yes"));
+        assert!(!text.lines().any(|line| line.starts_with("HOME=")));
+    }
+
+    #[test]
+    fn command_reads_stdin_from_redirected_file() {
+        let input = temp_path("stdin-command.txt");
+        std::fs::write(&input, "from-file\n").unwrap();
+        let mut plan = bare("cat", &[]);
+        plan.stdin = Some(spar_command::Redirection::File {
+            path: input.to_string_lossy().into_owned(),
+            mode: spar_command::RedirectMode::Truncate,
+        });
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            ..ExecutionOptions::default()
+        };
+
+        let output = run_command(&plan, &options).unwrap();
+
+        assert_eq!(output.stdout.unwrap(), b"from-file\n");
+        let _ = std::fs::remove_file(input);
+    }
+
+    #[test]
     fn pipeline_data_flows_through_every_stage() {
         let pipeline = spar_command::PipelinePlan {
             commands: vec![bare("printf", &["a\\nb\\nc\\n"]), bare("grep", &["b"])],
@@ -745,6 +821,50 @@ mod tests {
         let out = run_pipeline(&pipeline, &options).unwrap();
         assert_eq!(String::from_utf8(out.stdout.unwrap()).unwrap(), "b\n");
         assert!(out.status.success);
+    }
+
+    #[test]
+    fn pipeline_uses_explicit_environment_for_every_stage() {
+        let pipeline = spar_command::PipelinePlan {
+            commands: vec![
+                bare("/usr/bin/env", &[]),
+                bare("/usr/bin/grep", &["^ONLY=yes$"]),
+            ],
+        };
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            environment: Some(vec![("ONLY".into(), "yes".into())]),
+            ..ExecutionOptions::default()
+        };
+
+        let output = run_pipeline(&pipeline, &options).unwrap();
+
+        assert!(output.status.success);
+        assert_eq!(output.stdout.unwrap(), b"ONLY=yes\n");
+    }
+
+    #[test]
+    fn pipeline_first_stage_reads_stdin_from_redirected_file() {
+        let input = temp_path("stdin-pipeline.txt");
+        std::fs::write(&input, "alpha\nbeta\n").unwrap();
+        let mut first = bare("cat", &[]);
+        first.stdin = Some(spar_command::Redirection::File {
+            path: input.to_string_lossy().into_owned(),
+            mode: spar_command::RedirectMode::Truncate,
+        });
+        let pipeline = spar_command::PipelinePlan {
+            commands: vec![first, bare("grep", &["beta"])],
+        };
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            ..ExecutionOptions::default()
+        };
+
+        let output = run_pipeline(&pipeline, &options).unwrap();
+
+        assert!(output.status.success);
+        assert_eq!(output.stdout.unwrap(), b"beta\n");
+        let _ = std::fs::remove_file(input);
     }
 
     #[test]
