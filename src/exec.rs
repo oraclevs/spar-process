@@ -20,6 +20,86 @@ pub struct CommandOutput {
     pub stderr: Option<Vec<u8>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanOutcome {
+    pub success: bool,
+    pub exit_code: i32,
+}
+
+pub trait StepExecutor {
+    type Error;
+
+    fn run_command(
+        &mut self,
+        command: &spar_command::CommandPlan,
+    ) -> Result<ExitStatus, Self::Error>;
+
+    fn run_pipeline(
+        &mut self,
+        pipeline: &spar_command::PipelinePlan,
+    ) -> Result<ExitStatus, Self::Error>;
+}
+
+pub fn run_plan<E: StepExecutor>(
+    plan: &spar_command::ShellPlan,
+    executor: &mut E,
+) -> Result<PlanOutcome, E::Error> {
+    let mut outcome = PlanOutcome {
+        success: true,
+        exit_code: 0,
+    };
+
+    for (join, step) in &plan.steps {
+        let should_run = match join {
+            spar_command::Join::Always => true,
+            spar_command::Join::OnSuccess => outcome.success,
+            spar_command::Join::OnFailure => !outcome.success,
+        };
+        if !should_run {
+            continue;
+        }
+
+        let status = match step {
+            spar_command::Step::Command(command) => executor.run_command(command)?,
+            spar_command::Step::Pipeline(pipeline) => executor.run_pipeline(pipeline)?,
+        };
+        outcome = PlanOutcome {
+            success: status.success,
+            exit_code: status.code.unwrap_or(if status.success { 0 } else { 1 }),
+        };
+    }
+
+    Ok(outcome)
+}
+
+pub struct ExternalExecutor<'a> {
+    options: &'a ExecutionOptions,
+}
+
+impl<'a> ExternalExecutor<'a> {
+    pub fn new(options: &'a ExecutionOptions) -> Self {
+        Self { options }
+    }
+}
+
+impl StepExecutor for ExternalExecutor<'_> {
+    type Error = std::io::Error;
+
+    fn run_command(
+        &mut self,
+        command: &spar_command::CommandPlan,
+    ) -> Result<ExitStatus, Self::Error> {
+        run_command(command, self.options).map(|output| output.status)
+    }
+
+    fn run_pipeline(
+        &mut self,
+        pipeline: &spar_command::PipelinePlan,
+    ) -> Result<ExitStatus, Self::Error> {
+        run_pipeline(pipeline, self.options).map(|output| output.status)
+    }
+}
+
 use std::process::{Command, Stdio};
 
 /// A stream's real source when it's neither a not-yet-existing captured
@@ -502,8 +582,10 @@ mod tests {
             path: path.to_string_lossy().into_owned(),
             mode: spar_command::RedirectMode::Truncate,
         });
-        let mut options = ExecutionOptions::default();
-        options.capture_stdout = true;
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            ..ExecutionOptions::default()
+        };
         let out = run_command(&plan, &options).unwrap();
         assert!(
             out.stdout.is_none(),
@@ -558,8 +640,10 @@ mod tests {
             path: path.to_string_lossy().into_owned(),
             mode: spar_command::RedirectMode::Truncate,
         });
-        let mut options = ExecutionOptions::default();
-        options.capture_stdout = true;
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            ..ExecutionOptions::default()
+        };
         let out = run_command(&plan, &options).unwrap();
         assert_eq!(String::from_utf8(out.stdout.unwrap()).unwrap(), "out\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "err\n");
@@ -570,8 +654,10 @@ mod tests {
     fn stderr_duplicate_fd_one_merges_into_stdout_capture() {
         let mut plan = bare("sh", &["-c", "echo out; echo err 1>&2"]);
         plan.stderr = Some(spar_command::Redirection::DuplicateFd(1));
-        let mut options = ExecutionOptions::default();
-        options.capture_stdout = true;
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            ..ExecutionOptions::default()
+        };
         let out = run_command(&plan, &options).unwrap();
         let combined = String::from_utf8(out.stdout.unwrap()).unwrap();
         assert!(combined.contains("out"));
@@ -610,8 +696,10 @@ mod tests {
         plan.cwd = Some(spar_command::WorkingDirectory::Path(
             dir.to_string_lossy().into_owned(),
         ));
-        let mut options = ExecutionOptions::default();
-        options.capture_stdout = true;
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            ..ExecutionOptions::default()
+        };
         let out = run_command(&plan, &options).unwrap();
         let printed = String::from_utf8(out.stdout.unwrap()).unwrap();
         assert_eq!(
@@ -635,8 +723,10 @@ mod tests {
             key: "SPAR_PROCESS_TEST_OVERRIDE".into(),
             value: "override-value".into(),
         }];
-        let mut options = ExecutionOptions::default();
-        options.capture_stdout = true;
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            ..ExecutionOptions::default()
+        };
         let out = run_command(&plan, &options).unwrap();
         let printed = String::from_utf8(out.stdout.unwrap()).unwrap();
         assert_eq!(printed, "inherited-value|override-value");
@@ -648,8 +738,10 @@ mod tests {
         let pipeline = spar_command::PipelinePlan {
             commands: vec![bare("printf", &["a\\nb\\nc\\n"]), bare("grep", &["b"])],
         };
-        let mut options = ExecutionOptions::default();
-        options.capture_stdout = true;
+        let options = ExecutionOptions {
+            capture_stdout: true,
+            ..ExecutionOptions::default()
+        };
         let out = run_pipeline(&pipeline, &options).unwrap();
         assert_eq!(String::from_utf8(out.stdout.unwrap()).unwrap(), "b\n");
         assert!(out.status.success);
@@ -724,5 +816,95 @@ mod tests {
         };
         assert_eq!(out.stdout.as_deref(), Some(b"hi\n".as_slice()));
         assert!(out.stderr.is_none());
+    }
+
+    #[derive(Default)]
+    struct RecordingExecutor {
+        statuses: std::collections::VecDeque<ExitStatus>,
+        commands: Vec<String>,
+    }
+
+    impl StepExecutor for RecordingExecutor {
+        type Error = std::convert::Infallible;
+
+        fn run_command(
+            &mut self,
+            command: &spar_command::CommandPlan,
+        ) -> Result<ExitStatus, Self::Error> {
+            self.commands.push(command.program.clone());
+            Ok(self.statuses.pop_front().unwrap())
+        }
+
+        fn run_pipeline(
+            &mut self,
+            pipeline: &spar_command::PipelinePlan,
+        ) -> Result<ExitStatus, Self::Error> {
+            self.commands
+                .push(format!("pipeline:{}", pipeline.commands.len()));
+            Ok(self.statuses.pop_front().unwrap())
+        }
+    }
+
+    fn succeeded() -> ExitStatus {
+        ExitStatus {
+            success: true,
+            code: Some(0),
+        }
+    }
+
+    fn failed(code: i32) -> ExitStatus {
+        ExitStatus {
+            success: false,
+            code: Some(code),
+        }
+    }
+
+    fn command_step(program: &str) -> spar_command::Step {
+        spar_command::Step::Command(bare(program, &[]))
+    }
+
+    #[test]
+    fn run_plan_honors_success_and_failure_joins() {
+        use spar_command::{Join, ShellPlan};
+
+        let plan = ShellPlan {
+            steps: vec![
+                (Join::Always, command_step("first")),
+                (Join::OnFailure, command_step("recovery")),
+                (Join::OnSuccess, command_step("last")),
+            ],
+        };
+        let mut executor = RecordingExecutor {
+            statuses: [failed(7), succeeded(), succeeded()].into(),
+            ..Default::default()
+        };
+
+        let outcome = run_plan(&plan, &mut executor).unwrap();
+
+        assert_eq!(executor.commands, ["first", "recovery", "last"]);
+        assert_eq!(outcome.exit_code, 0);
+        assert!(outcome.success);
+    }
+
+    #[test]
+    fn run_plan_stops_unhandled_failure_before_next_success_step() {
+        use spar_command::{Join, ShellPlan};
+
+        let plan = ShellPlan {
+            steps: vec![
+                (Join::Always, command_step("first")),
+                (Join::OnSuccess, command_step("must-not-run")),
+            ],
+        };
+        let mut executor = RecordingExecutor {
+            statuses: [failed(9)].into(),
+            ..Default::default()
+        };
+
+        let outcome = run_plan(&plan, &mut executor).unwrap();
+
+        assert_eq!(executor.commands, ["first"]);
+        assert_eq!(outcome.exit_code, 9);
+        assert!(!outcome.success);
     }
 }
