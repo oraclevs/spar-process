@@ -7,6 +7,58 @@ pub struct ExitStatus {
     pub code: Option<i32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessStatus {
+    pub code: i32,
+    pub success: bool,
+    pub signal: Option<i32>,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineStatus {
+    pub code: i32,
+    pub success: bool,
+    pub processes: Vec<ProcessStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessResult {
+    pub status: PipelineStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub struct Job {
+    children: Vec<std::process::Child>,
+}
+
+impl Job {
+    pub fn pid(&self) -> u32 {
+        self.children.last().map_or(0, std::process::Child::id)
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<ProcessStatus> {
+        if self.children.is_empty() {
+            return Err(std::io::Error::other("background job already waited"));
+        }
+        let mut final_status = None;
+        for mut child in self.children.drain(..) {
+            let pid = child.id();
+            final_status = Some(process_status(pid, child.wait()?));
+        }
+        Ok(final_status.expect("non-empty job"))
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        for mut child in self.children.drain(..) {
+            let _ = child.wait();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionOptions {
     pub capture_stdout: bool,
@@ -19,6 +71,7 @@ pub struct CommandOutput {
     pub status: ExitStatus,
     pub stdout: Option<Vec<u8>>,
     pub stderr: Option<Vec<u8>>,
+    pub pipeline_status: Option<PipelineStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +162,107 @@ impl StepExecutor for ExternalExecutor<'_> {
 }
 
 use std::process::{Command, Stdio};
+
+#[cfg(unix)]
+fn apply_ordered_redirections(
+    command: &mut Command,
+    redirections: &[spar_command::OrderedRedirection],
+) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let redirections = redirections.to_vec();
+    for redirect in &redirections {
+        if let spar_command::Redirection::File { path, .. } = &redirect.target {
+            std::ffi::CString::new(path.as_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "redirection path contains a NUL byte",
+                )
+            })?;
+        }
+    }
+    unsafe {
+        command.pre_exec(move || {
+            for redirect in &redirections {
+                let destination = i32::try_from(redirect.fd).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "fd exceeds i32")
+                })?;
+                match &redirect.target {
+                    spar_command::Redirection::DuplicateFd(source) => {
+                        let source = i32::try_from(*source).map_err(|_| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidInput, "fd exceeds i32")
+                        })?;
+                        if libc::dup2(source, destination) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    spar_command::Redirection::File { path, mode } => {
+                        let path = std::ffi::CString::new(path.as_bytes()).expect("validated path");
+                        let flags = if redirect.fd == 0 {
+                            libc::O_RDONLY
+                        } else {
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | match mode {
+                                    spar_command::RedirectMode::Truncate => libc::O_TRUNC,
+                                    spar_command::RedirectMode::Append => libc::O_APPEND,
+                                }
+                        };
+                        let opened = libc::open(path.as_ptr(), flags, 0o666);
+                        if opened < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        let duplicated = libc::dup2(opened, destination);
+                        libc::close(opened);
+                        if duplicated < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_ordered_redirections(
+    _command: &mut Command,
+    redirections: &[spar_command::OrderedRedirection],
+) -> std::io::Result<()> {
+    if redirections.is_empty() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "generic fd redirections require Unix",
+        ))
+    }
+}
+
+fn process_status(pid: u32, status: std::process::ExitStatus) -> ProcessStatus {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    let signal = {
+        #[cfg(unix)]
+        {
+            status.signal()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+    let code = status
+        .code()
+        .unwrap_or_else(|| signal.map_or(1, |signal| 128 + signal));
+    ProcessStatus {
+        code,
+        success: status.success(),
+        signal,
+        pid,
+    }
+}
 
 /// A stream's real source when it's neither a not-yet-existing captured
 /// pipe nor a `DuplicateFd` reference to the *other* stream — either an
@@ -372,6 +526,7 @@ pub fn run_command(
     )?;
     command.stdout(stdout_stdio);
     command.stderr(stderr_stdio);
+    apply_ordered_redirections(&mut command, &plan.redirections)?;
 
     let child = command.spawn()?;
     // `Command` retains ownership of the `Stdio` it was configured with —
@@ -406,6 +561,7 @@ pub fn run_command(
     // the manual-pipe path above, its `Stdio` was a raw fd rather than
     // `Stdio::piped()`, so `Child::stdout`/`stderr` are already `None`
     // and this just waits.
+    let pid = child.id();
     let output = child.wait_with_output()?;
 
     let mut stdout = (plan.stdout.is_none() && options.capture_stdout).then_some(output.stdout);
@@ -424,6 +580,11 @@ pub fn run_command(
         },
         stdout,
         stderr,
+        pipeline_status: Some(PipelineStatus {
+            code: output.status.code().unwrap_or(1),
+            success: output.status.success(),
+            processes: vec![process_status(pid, output.status)],
+        }),
     })
 }
 
@@ -473,6 +634,7 @@ pub fn run_pipeline(
         };
         command.stdout(stdout_stdio);
         command.stderr(stderr_stdio);
+        apply_ordered_redirections(&mut command, &command_plan.redirections)?;
 
         let mut child = command.spawn()?;
         // As in `run_command`, a manually-created pipe remains open while
@@ -505,20 +667,27 @@ pub fn run_pipeline(
     };
 
     let final_child = children.pop().expect("non-empty pipeline checked above");
+    let final_pid = final_child.id();
     let final_output = final_child.wait_with_output()?;
     let mut statuses = Vec::with_capacity(plan.commands.len());
     for mut child in children {
-        statuses.push(child.wait()?);
+        let pid = child.id();
+        statuses.push((pid, child.wait()?));
     }
-    statuses.push(final_output.status);
+    statuses.push((final_pid, final_output.status));
 
-    let success = statuses.iter().all(std::process::ExitStatus::success);
-    let status_for_code = if success {
-        statuses.last()
+    let process_statuses: Vec<_> = statuses
+        .into_iter()
+        .map(|(pid, status)| process_status(pid, status))
+        .collect();
+    let success = process_statuses.iter().all(|status| status.success);
+    let code = if success {
+        process_statuses.last()
     } else {
-        statuses.iter().rev().find(|status| !status.success())
+        process_statuses.iter().rev().find(|status| !status.success)
     }
-    .expect("non-empty pipeline has at least one status");
+    .expect("non-empty pipeline has at least one status")
+    .code;
 
     let last_plan = &plan.commands[last_index];
     let mut stdout =
@@ -534,16 +703,126 @@ pub fn run_pipeline(
     Ok(CommandOutput {
         status: ExitStatus {
             success,
-            code: status_for_code.code(),
+            code: Some(code),
         },
         stdout,
         stderr,
+        pipeline_status: Some(PipelineStatus {
+            code,
+            success,
+            processes: process_statuses,
+        }),
     })
+}
+
+pub fn capture_pipeline(plan: &spar_command::PipelinePlan) -> std::io::Result<ProcessResult> {
+    let output = run_pipeline(
+        plan,
+        &ExecutionOptions {
+            capture_stdout: true,
+            capture_stderr: true,
+            environment: None,
+        },
+    )?;
+    Ok(ProcessResult {
+        status: output
+            .pipeline_status
+            .expect("run_pipeline always sets status"),
+        stdout: output.stdout.unwrap_or_default(),
+        stderr: output.stderr.unwrap_or_default(),
+    })
+}
+
+pub fn spawn_background(plan: &spar_command::CommandPlan) -> std::io::Result<Job> {
+    let options = ExecutionOptions::default();
+    let mut command = Command::new(&plan.program);
+    command.args(&plan.args);
+    if let Some(spar_command::WorkingDirectory::Path(path)) = &plan.cwd {
+        command.current_dir(path);
+    }
+    apply_environment(&mut command, plan, &options);
+    command.stdin(resolve_stdin(&plan.stdin)?);
+    let (stdout, stderr, _) = resolve_stdio_pair(&plan.stdout, &plan.stderr, false, false)?;
+    command.stdout(stdout).stderr(stderr);
+    apply_ordered_redirections(&mut command, &plan.redirections)?;
+    Ok(Job {
+        children: vec![command.spawn()?],
+    })
+}
+
+pub fn spawn_pipeline_background(plan: &spar_command::PipelinePlan) -> std::io::Result<Job> {
+    if plan.commands.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pipeline must contain at least one command",
+        ));
+    }
+    let options = ExecutionOptions::default();
+    let last_index = plan.commands.len() - 1;
+    let mut children = Vec::with_capacity(plan.commands.len());
+    let mut next_stdin = None;
+    for (index, command_plan) in plan.commands.iter().enumerate() {
+        let mut command = Command::new(&command_plan.program);
+        command.args(&command_plan.args);
+        apply_environment(&mut command, command_plan, &options);
+        if let Some(spar_command::WorkingDirectory::Path(path)) = &command_plan.cwd {
+            command.current_dir(path);
+        }
+        command.stdin(match next_stdin.take() {
+            Some(stdin) => stdin,
+            None => resolve_stdin(&command_plan.stdin)?,
+        });
+        if index == last_index {
+            let (stdout, stderr, _) =
+                resolve_stdio_pair(&command_plan.stdout, &command_plan.stderr, false, false)?;
+            command.stdout(stdout).stderr(stderr);
+        } else {
+            let (stdout, stderr, manual) =
+                resolve_stdio_pair(&None, &command_plan.stderr, true, false)?;
+            command.stdout(stdout).stderr(stderr);
+            if manual.is_some() {
+                return Err(std::io::Error::other(
+                    "background pipeline does not support duplicated intermediate stdout",
+                ));
+            }
+        }
+        apply_ordered_redirections(&mut command, &command_plan.redirections)?;
+        let mut child = command.spawn()?;
+        if index != last_index {
+            next_stdin = Some(Stdio::from(child.stdout.take().ok_or_else(|| {
+                std::io::Error::other("intermediate pipeline stdout was not piped")
+            })?));
+        }
+        children.push(child);
+    }
+    Ok(Job { children })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_pipeline_result_keeps_each_process_status_and_raw_bytes() {
+        let pipeline = spar_command::PipelinePlan {
+            commands: vec![bare("false", &[]), bare("printf", &["\\xff"])],
+        };
+        let result = capture_pipeline(&pipeline).unwrap();
+
+        assert_eq!(result.status.processes.len(), 2);
+        assert_eq!(result.status.processes[0].code, 1);
+        assert_eq!(result.status.code, 1);
+        assert_eq!(result.stdout, [0xff]);
+    }
+
+    #[test]
+    fn background_job_is_owned_and_waitable() {
+        let mut job = spawn_background(&bare("sh", &["-c", "exit 7"])).unwrap();
+        assert!(job.pid() > 0);
+        let status = job.wait().unwrap();
+        assert_eq!(status.code, 7);
+        assert!(!status.success);
+    }
 
     fn bare(program: &str, args: &[&str]) -> spar_command::CommandPlan {
         spar_command::CommandPlan {
@@ -554,7 +833,39 @@ mod tests {
             stdin: None,
             stdout: None,
             stderr: None,
+            redirections: vec![],
+            background: false,
         }
+    }
+
+    #[test]
+    fn generic_redirections_are_applied_left_to_right() {
+        let path = temp_path("ordered.log");
+        let mut plan = bare("sh", &["-c", "printf out; printf err >&2"]);
+        plan.redirections = vec![
+            spar_command::OrderedRedirection {
+                fd: 2,
+                target: spar_command::Redirection::DuplicateFd(1),
+            },
+            spar_command::OrderedRedirection {
+                fd: 1,
+                target: spar_command::Redirection::File {
+                    path: path.to_string_lossy().into_owned(),
+                    mode: spar_command::RedirectMode::Truncate,
+                },
+            },
+        ];
+        let output = run_command(
+            &plan,
+            &ExecutionOptions {
+                capture_stdout: true,
+                ..ExecutionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(output.stdout.unwrap(), b"err");
+        assert_eq!(std::fs::read(&path).unwrap(), b"out");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -940,6 +1251,7 @@ mod tests {
             },
             stdout: Some(b"hi\n".to_vec()),
             stderr: None,
+            pipeline_status: None,
         };
         assert_eq!(out.stdout.as_deref(), Some(b"hi\n".as_slice()));
         assert!(out.stderr.is_none());
