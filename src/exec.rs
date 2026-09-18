@@ -40,7 +40,7 @@ impl Job {
 
     pub fn wait(&mut self) -> std::io::Result<ProcessStatus> {
         if self.children.is_empty() {
-            return Err(std::io::Error::other("background job already waited"));
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "background job already waited"));
         }
         let mut final_status = None;
         for mut child in self.children.drain(..) {
@@ -48,6 +48,24 @@ impl Job {
             final_status = Some(process_status(pid, child.wait()?));
         }
         Ok(final_status.expect("non-empty job"))
+    }
+
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        if self.children.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "background job already completed"));
+        }
+        let mut first_error = None;
+        for child in &mut self.children {
+            if let Err(error) = child.kill() {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -492,6 +510,39 @@ fn resolve_stdin(redirection: &Option<spar_command::Redirection>) -> std::io::Re
     }
 }
 
+fn resolve_relative_redirection_paths(
+    plan: &spar_command::CommandPlan,
+) -> spar_command::CommandPlan {
+    let Some(spar_command::WorkingDirectory::Path(cwd)) = &plan.cwd else {
+        return plan.clone();
+    };
+    let cwd = std::path::Path::new(cwd);
+    let resolve = |redirection: &mut spar_command::Redirection| {
+        if let spar_command::Redirection::File { path, .. } = redirection {
+            let candidate = std::path::Path::new(path);
+            if candidate.is_relative() {
+                *path = cwd.join(candidate).to_string_lossy().into_owned();
+            }
+        }
+    };
+
+    let mut resolved = plan.clone();
+    for redirection in [
+        resolved.stdin.as_mut(),
+        resolved.stdout.as_mut(),
+        resolved.stderr.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        resolve(redirection);
+    }
+    for redirection in &mut resolved.redirections {
+        resolve(&mut redirection.target);
+    }
+    resolved
+}
+
 fn apply_environment(
     command: &mut Command,
     plan: &spar_command::CommandPlan,
@@ -510,6 +561,8 @@ pub fn run_command(
     plan: &spar_command::CommandPlan,
     options: &ExecutionOptions,
 ) -> std::io::Result<CommandOutput> {
+    let resolved_plan = resolve_relative_redirection_paths(plan);
+    let plan = &resolved_plan;
     let mut command = Command::new(&plan.program);
     command.args(&plan.args);
     if let Some(spar_command::WorkingDirectory::Path(path)) = &plan.cwd {
@@ -605,6 +658,8 @@ pub fn run_pipeline(
     let mut final_manual_capture = None;
 
     for (index, command_plan) in plan.commands.iter().enumerate() {
+        let resolved_plan = resolve_relative_redirection_paths(command_plan);
+        let command_plan = &resolved_plan;
         let is_last = index == last_index;
         let mut command = Command::new(&command_plan.program);
         command.args(&command_plan.args);
@@ -734,13 +789,21 @@ pub fn capture_pipeline(plan: &spar_command::PipelinePlan) -> std::io::Result<Pr
 }
 
 pub fn spawn_background(plan: &spar_command::CommandPlan) -> std::io::Result<Job> {
-    let options = ExecutionOptions::default();
+    spawn_background_with_options(plan, &ExecutionOptions::default())
+}
+
+pub fn spawn_background_with_options(
+    plan: &spar_command::CommandPlan,
+    options: &ExecutionOptions,
+) -> std::io::Result<Job> {
+    let resolved_plan = resolve_relative_redirection_paths(plan);
+    let plan = &resolved_plan;
     let mut command = Command::new(&plan.program);
     command.args(&plan.args);
     if let Some(spar_command::WorkingDirectory::Path(path)) = &plan.cwd {
         command.current_dir(path);
     }
-    apply_environment(&mut command, plan, &options);
+    apply_environment(&mut command, plan, options);
     command.stdin(resolve_stdin(&plan.stdin)?);
     let (stdout, stderr, _) = resolve_stdio_pair(&plan.stdout, &plan.stderr, false, false)?;
     command.stdout(stdout).stderr(stderr);
@@ -751,20 +814,28 @@ pub fn spawn_background(plan: &spar_command::CommandPlan) -> std::io::Result<Job
 }
 
 pub fn spawn_pipeline_background(plan: &spar_command::PipelinePlan) -> std::io::Result<Job> {
+    spawn_pipeline_background_with_options(plan, &ExecutionOptions::default())
+}
+
+pub fn spawn_pipeline_background_with_options(
+    plan: &spar_command::PipelinePlan,
+    options: &ExecutionOptions,
+) -> std::io::Result<Job> {
     if plan.commands.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "pipeline must contain at least one command",
         ));
     }
-    let options = ExecutionOptions::default();
     let last_index = plan.commands.len() - 1;
     let mut children = Vec::with_capacity(plan.commands.len());
     let mut next_stdin = None;
     for (index, command_plan) in plan.commands.iter().enumerate() {
+        let resolved_plan = resolve_relative_redirection_paths(command_plan);
+        let command_plan = &resolved_plan;
         let mut command = Command::new(&command_plan.program);
         command.args(&command_plan.args);
-        apply_environment(&mut command, command_plan, &options);
+        apply_environment(&mut command, command_plan, options);
         if let Some(spar_command::WorkingDirectory::Path(path)) = &command_plan.cwd {
             command.current_dir(path);
         }
@@ -1060,6 +1131,29 @@ mod tests {
     }
 
     #[test]
+    fn run_command_resolves_relative_redirects_against_cwd_override() {
+        let dir = std::env::temp_dir().join(format!(
+            "spar-process-cwd-redirect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut plan = bare("printf", &["from-cwd"]);
+        plan.cwd = Some(spar_command::WorkingDirectory::Path(
+            dir.to_string_lossy().into_owned(),
+        ));
+        plan.stdout = Some(spar_command::Redirection::File {
+            path: "result.txt".into(),
+            mode: spar_command::RedirectMode::Truncate,
+        });
+
+        run_command(&plan, &ExecutionOptions::default()).unwrap();
+        assert_eq!(std::fs::read(dir.join("result.txt")).unwrap(), b"from-cwd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn run_command_applies_env_override_without_dropping_inherited_vars() {
         std::env::set_var("SPAR_PROCESS_TEST_INHERITED", "inherited-value");
         let mut plan = bare(
@@ -1105,6 +1199,25 @@ mod tests {
         assert!(text.lines().any(|line| line == "KEEP=override"));
         assert!(text.lines().any(|line| line == "ONLY=yes"));
         assert!(!text.lines().any(|line| line.starts_with("HOME=")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_command_uses_explicit_environment() {
+        let output = temp_path("background-env.txt");
+        let script = format!("printf '%s' \"$ONLY\" > '{}'", output.display());
+        let plan = bare("/bin/sh", &["-c", &script]);
+        let options = ExecutionOptions {
+            environment: Some(vec![("ONLY".into(), "runtime-context".into())]),
+            ..ExecutionOptions::default()
+        };
+
+        let mut job = spawn_background_with_options(&plan, &options).unwrap();
+        let status = job.wait().unwrap();
+
+        assert!(status.success);
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "runtime-context");
+        let _ = std::fs::remove_file(output);
     }
 
     #[test]
