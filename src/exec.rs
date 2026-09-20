@@ -30,17 +30,25 @@ pub struct ProcessResult {
 }
 
 pub struct Job {
+    spawned: crate::job::SpawnedJob,
     children: Vec<std::process::Child>,
 }
 
 impl Job {
     pub fn pid(&self) -> u32 {
-        self.children.last().map_or(0, std::process::Child::id)
+        self.spawned.last_pid()
+    }
+
+    pub fn pgid(&self) -> crate::job::ProcessGroupId {
+        self.spawned.pgid
     }
 
     pub fn wait(&mut self) -> std::io::Result<ProcessStatus> {
         if self.children.is_empty() {
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, "background job already waited"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "background job already waited",
+            ));
         }
         let mut final_status = None;
         for mut child in self.children.drain(..) {
@@ -52,19 +60,29 @@ impl Job {
 
     pub fn kill(&mut self) -> std::io::Result<()> {
         if self.children.is_empty() {
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, "background job already completed"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "background job already completed",
+            ));
         }
-        let mut first_error = None;
-        for child in &mut self.children {
-            if let Err(error) = child.kill() {
-                if first_error.is_none() {
-                    first_error = Some(error);
+        #[cfg(unix)]
+        {
+            return crate::job::signal_process_group(self.spawned.pgid, libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        {
+            let mut first_error = None;
+            for child in &mut self.children {
+                if let Err(error) = child.kill() {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
         }
     }
 }
@@ -645,6 +663,17 @@ pub fn run_pipeline(
     plan: &spar_command::PipelinePlan,
     options: &ExecutionOptions,
 ) -> std::io::Result<CommandOutput> {
+    run_pipeline_with_input(plan, options, None)
+}
+
+/// Runs a pipeline while optionally feeding exact bytes to the first stage.
+/// External stages still share ordinary OS pipes; the byte feed is used by
+/// embedders such as Sparsh at in-process pipeline boundaries.
+pub fn run_pipeline_with_input(
+    plan: &spar_command::PipelinePlan,
+    options: &ExecutionOptions,
+    input: Option<Vec<u8>>,
+) -> std::io::Result<CommandOutput> {
     if plan.commands.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -656,6 +685,8 @@ pub fn run_pipeline(
     let mut children = Vec::with_capacity(plan.commands.len());
     let mut next_stdin = None;
     let mut final_manual_capture = None;
+    let mut input = input;
+    let mut input_writer = None;
 
     for (index, command_plan) in plan.commands.iter().enumerate() {
         let resolved_plan = resolve_relative_redirection_paths(command_plan);
@@ -668,8 +699,11 @@ pub fn run_pipeline(
         }
         apply_environment(&mut command, command_plan, options);
 
+        let feed_input = index == 0 && input.is_some() && command_plan.stdin.is_none();
         if let Some(stdin) = next_stdin.take() {
             command.stdin(stdin);
+        } else if feed_input {
+            command.stdin(Stdio::piped());
         } else {
             command.stdin(resolve_stdin(&command_plan.stdin)?);
         }
@@ -695,6 +729,16 @@ pub fn run_pipeline(
         // As in `run_command`, a manually-created pipe remains open while
         // its configured `Command` owns a copy of the write end.
         drop(command);
+
+        if feed_input {
+            let bytes = input.take().expect("feed_input requires bytes");
+            let mut stdin = child.stdin.take().ok_or_else(|| {
+                std::io::Error::other("pipeline input was configured as piped but unavailable")
+            })?;
+            input_writer = Some(std::thread::spawn(move || {
+                std::io::Write::write_all(&mut stdin, &bytes)
+            }));
+        }
 
         if is_last {
             final_manual_capture = manual_capture;
@@ -755,6 +799,15 @@ pub fn run_pipeline(
         None => {}
     }
 
+    if let Some(writer) = input_writer {
+        match writer.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(std::io::Error::other("pipeline input writer panicked")),
+        }
+    }
+
     Ok(CommandOutput {
         status: ExitStatus {
             success,
@@ -796,6 +849,44 @@ pub fn spawn_background_with_options(
     plan: &spar_command::CommandPlan,
     options: &ExecutionOptions,
 ) -> std::io::Result<Job> {
+    let (spawned, children) = spawn_job_command_owned(plan, options)?;
+    Ok(Job { spawned, children })
+}
+
+pub fn spawn_pipeline_background(plan: &spar_command::PipelinePlan) -> std::io::Result<Job> {
+    spawn_pipeline_background_with_options(plan, &ExecutionOptions::default())
+}
+
+pub fn spawn_pipeline_background_with_options(
+    plan: &spar_command::PipelinePlan,
+    options: &ExecutionOptions,
+) -> std::io::Result<Job> {
+    let (spawned, children) = spawn_job_pipeline_owned(plan, options)?;
+    Ok(Job { spawned, children })
+}
+
+pub fn spawn_job_command(
+    plan: &spar_command::CommandPlan,
+    options: &ExecutionOptions,
+) -> std::io::Result<crate::job::SpawnedJob> {
+    let (spawned, children) = spawn_job_command_owned(plan, options)?;
+    drop(children);
+    Ok(spawned)
+}
+
+pub fn spawn_job_pipeline(
+    plan: &spar_command::PipelinePlan,
+    options: &ExecutionOptions,
+) -> std::io::Result<crate::job::SpawnedJob> {
+    let (spawned, children) = spawn_job_pipeline_owned(plan, options)?;
+    drop(children);
+    Ok(spawned)
+}
+
+fn spawn_job_command_owned(
+    plan: &spar_command::CommandPlan,
+    options: &ExecutionOptions,
+) -> std::io::Result<(crate::job::SpawnedJob, Vec<std::process::Child>)> {
     let resolved_plan = resolve_relative_redirection_paths(plan);
     let plan = &resolved_plan;
     let mut command = Command::new(&plan.program);
@@ -807,29 +898,42 @@ pub fn spawn_background_with_options(
     command.stdin(resolve_stdin(&plan.stdin)?);
     let (stdout, stderr, _) = resolve_stdio_pair(&plan.stdout, &plan.stderr, false, false)?;
     command.stdout(stdout).stderr(stderr);
+    crate::job::configure_process_group(&mut command, None);
     apply_ordered_redirections(&mut command, &plan.redirections)?;
-    Ok(Job {
-        children: vec![command.spawn()?],
-    })
+
+    let child = command.spawn()?;
+    let pid = child.id();
+    let pgid = crate::job::ProcessGroupId(
+        i32::try_from(pid)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "pid exceeds i32"))?,
+    );
+    crate::job::confirm_process_group(pid, pgid)?;
+    Ok((
+        crate::job::SpawnedJob {
+            pgid,
+            processes: vec![crate::job::SpawnedProcess { pid }],
+        },
+        vec![child],
+    ))
 }
 
-pub fn spawn_pipeline_background(plan: &spar_command::PipelinePlan) -> std::io::Result<Job> {
-    spawn_pipeline_background_with_options(plan, &ExecutionOptions::default())
-}
-
-pub fn spawn_pipeline_background_with_options(
+fn spawn_job_pipeline_owned(
     plan: &spar_command::PipelinePlan,
     options: &ExecutionOptions,
-) -> std::io::Result<Job> {
+) -> std::io::Result<(crate::job::SpawnedJob, Vec<std::process::Child>)> {
     if plan.commands.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "pipeline must contain at least one command",
         ));
     }
+
     let last_index = plan.commands.len() - 1;
     let mut children = Vec::with_capacity(plan.commands.len());
+    let mut processes = Vec::with_capacity(plan.commands.len());
     let mut next_stdin = None;
+    let mut pgid = None;
+
     for (index, command_plan) in plan.commands.iter().enumerate() {
         let resolved_plan = resolve_relative_redirection_paths(command_plan);
         let command_plan = &resolved_plan;
@@ -857,16 +961,45 @@ pub fn spawn_pipeline_background_with_options(
                 ));
             }
         }
+        crate::job::configure_process_group(&mut command, pgid);
         apply_ordered_redirections(&mut command, &command_plan.redirections)?;
-        let mut child = command.spawn()?;
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some(group) = pgid {
+                    #[cfg(unix)]
+                    let _ = crate::job::signal_process_group(group, libc::SIGTERM);
+                }
+                return Err(error);
+            }
+        };
+        let pid = child.id();
+        let group = match pgid {
+            Some(group) => group,
+            None => crate::job::ProcessGroupId(i32::try_from(pid).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "pid exceeds i32")
+            })?),
+        };
+        crate::job::confirm_process_group(pid, group)?;
+        pgid = Some(group);
+
         if index != last_index {
             next_stdin = Some(Stdio::from(child.stdout.take().ok_or_else(|| {
                 std::io::Error::other("intermediate pipeline stdout was not piped")
             })?));
         }
+        processes.push(crate::job::SpawnedProcess { pid });
         children.push(child);
     }
-    Ok(Job { children })
+
+    Ok((
+        crate::job::SpawnedJob {
+            pgid: pgid.expect("non-empty pipeline has a process group"),
+            processes,
+        },
+        children,
+    ))
 }
 
 #[cfg(test)]
@@ -884,6 +1017,24 @@ mod tests {
         assert_eq!(result.status.processes[0].code, 1);
         assert_eq!(result.status.code, 1);
         assert_eq!(result.stdout, [0xff]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipeline_children_share_one_process_group() {
+        let pipeline = spar_command::PipelinePlan {
+            commands: vec![bare("sleep", &["1"]), bare("cat", &[])],
+        };
+        let job = spawn_job_pipeline(&pipeline, &ExecutionOptions::default()).unwrap();
+        assert!(job.pgid.0 > 0);
+        for process in &job.processes {
+            let pgid = unsafe { libc::getpgid(process.pid as i32) };
+            assert_eq!(pgid, job.pgid.0);
+        }
+        crate::job::signal_process_group(job.pgid, libc::SIGTERM).unwrap();
+        for process in job.processes {
+            let _ = crate::job::wait_pid(process.pid, false);
+        }
     }
 
     #[test]
@@ -1509,4 +1660,49 @@ mod tests {
         assert_eq!(executor.commands, ["exit"]);
         assert!(outcome.success);
     }
+}
+
+/// Replaces the current Unix process with `plan`. On success this never returns.
+/// The returned error is the `exec(2)` failure.
+#[cfg(unix)]
+pub fn replace_process(
+    plan: &spar_command::CommandPlan,
+    options: &ExecutionOptions,
+) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+
+    let resolved_plan = resolve_relative_redirection_paths(plan);
+    let plan = &resolved_plan;
+    let mut command = Command::new(&plan.program);
+    command.args(&plan.args);
+    if let Some(spar_command::WorkingDirectory::Path(path)) = &plan.cwd {
+        command.current_dir(path);
+    }
+    apply_environment(&mut command, plan, options);
+    match resolve_stdin(&plan.stdin) {
+        Ok(stdin) => { command.stdin(stdin); }
+        Err(error) => return error,
+    }
+    match resolve_stdio_pair(&plan.stdout, &plan.stderr, false, false) {
+        Ok((stdout, stderr, _)) => {
+            command.stdout(stdout);
+            command.stderr(stderr);
+        }
+        Err(error) => return error,
+    }
+    if let Err(error) = apply_ordered_redirections(&mut command, &plan.redirections) {
+        return error;
+    }
+    command.exec()
+}
+
+#[cfg(not(unix))]
+pub fn replace_process(
+    _plan: &spar_command::CommandPlan,
+    _options: &ExecutionOptions,
+) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "exec process replacement requires Unix",
+    )
 }
