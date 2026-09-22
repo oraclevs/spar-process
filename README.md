@@ -1,13 +1,15 @@
 # spar-process
 
-Unix process execution over `spar-command`'s neutral command/pipeline plans.
+Unix process execution for `spar-command`'s plan types: turns a command or pipeline plan into a running process (or several, piped together) and reports back what happened.
 
-The crate provides both the existing foreground/blocking execution APIs and a
-bounded byte-streaming API (`stream_command` / `stream_pipeline`). Streaming
-keeps stdout and stderr tagged separately, uses process groups for
-cancellation, preserves per-process exit status, and deliberately contains no
-Spar runtime `Value`, `Table`, `Stream`, parser, or Sparsh dependency.
+## What's here
 
-See the original process-crate design history at
-`docs/superpowers/specs/2026-09-15-spar-process-crate-design.md` in the
-workspace-level planning history.
+- `exec` — foreground/blocking execution
+- `stream` — bounded byte-streaming (`stream_command`, `stream_pipeline`), stdout and stderr kept separately tagged
+- `job` — job control
+- `terminal`, `system` — terminal and system process helpers
+
+Uses process groups for cancellation and preserves per-process exit status. No Spar runtime `Value`/`Table`/`Stream`, no parser, no Sparsh dependency — just plans in, processes out.
+
+Part of the [Spar](https://github.com/oraclevs/spar) toolchain.
+License: MIT
