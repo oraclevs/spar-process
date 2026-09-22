@@ -45,10 +45,7 @@ impl Job {
 
     pub fn wait(&mut self) -> std::io::Result<ProcessStatus> {
         if self.children.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "background job already waited",
-            ));
+            return Err(std::io::Error::other("background job already waited"));
         }
         let mut final_status = None;
         for mut child in self.children.drain(..) {
@@ -60,14 +57,11 @@ impl Job {
 
     pub fn kill(&mut self) -> std::io::Result<()> {
         if self.children.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "background job already completed",
-            ));
+            return Err(std::io::Error::other("background job already completed"));
         }
         #[cfg(unix)]
         {
-            return crate::job::signal_process_group(self.spawned.pgid, libc::SIGKILL);
+            crate::job::signal_process_group(self.spawned.pgid, libc::SIGKILL)
         }
         #[cfg(not(unix))]
         {
@@ -200,7 +194,7 @@ impl StepExecutor for ExternalExecutor<'_> {
 use std::process::{Command, Stdio};
 
 #[cfg(unix)]
-fn apply_ordered_redirections(
+pub(crate) fn apply_ordered_redirections(
     command: &mut Command,
     redirections: &[spar_command::OrderedRedirection],
 ) -> std::io::Result<()> {
@@ -262,7 +256,7 @@ fn apply_ordered_redirections(
 }
 
 #[cfg(not(unix))]
-fn apply_ordered_redirections(
+pub(crate) fn apply_ordered_redirections(
     _command: &mut Command,
     redirections: &[spar_command::OrderedRedirection],
 ) -> std::io::Result<()> {
@@ -276,7 +270,7 @@ fn apply_ordered_redirections(
     }
 }
 
-fn process_status(pid: u32, status: std::process::ExitStatus) -> ProcessStatus {
+pub(crate) fn process_status(pid: u32, status: std::process::ExitStatus) -> ProcessStatus {
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     let signal = {
@@ -316,7 +310,7 @@ enum StreamSource {
     InheritFd(std::os::fd::RawFd),
 }
 
-type ResolvedStdioPair = (Stdio, Stdio, Option<(bool, std::fs::File)>);
+pub(crate) type ResolvedStdioPair = (Stdio, Stdio, Option<(bool, std::fs::File)>);
 
 fn open_source(redirection: &spar_command::Redirection) -> std::io::Result<StreamSource> {
     match redirection {
@@ -397,7 +391,7 @@ fn close_raw_fd(fd: std::os::fd::RawFd) {
 /// via a hand-built pipe — `(is_stdout, read_end)` naming which of
 /// `CommandOutput`'s slots the drained bytes belong to.
 #[cfg(unix)]
-fn resolve_stdio_pair(
+pub(crate) fn resolve_stdio_pair(
     stdout_redir: &Option<spar_command::Redirection>,
     stderr_redir: &Option<spar_command::Redirection>,
     capture_stdout: bool,
@@ -507,7 +501,9 @@ fn resolve_redirection(
     }
 }
 
-fn resolve_stdin(redirection: &Option<spar_command::Redirection>) -> std::io::Result<Stdio> {
+pub(crate) fn resolve_stdin(
+    redirection: &Option<spar_command::Redirection>,
+) -> std::io::Result<Stdio> {
     match redirection {
         Some(spar_command::Redirection::File {
             path,
@@ -528,7 +524,7 @@ fn resolve_stdin(redirection: &Option<spar_command::Redirection>) -> std::io::Re
     }
 }
 
-fn resolve_relative_redirection_paths(
+pub(crate) fn resolve_relative_redirection_paths(
     plan: &spar_command::CommandPlan,
 ) -> spar_command::CommandPlan {
     let Some(spar_command::WorkingDirectory::Path(cwd)) = &plan.cwd else {
@@ -561,7 +557,7 @@ fn resolve_relative_redirection_paths(
     resolved
 }
 
-fn apply_environment(
+pub(crate) fn apply_environment(
     command: &mut Command,
     plan: &spar_command::CommandPlan,
     options: &ExecutionOptions,
@@ -903,10 +899,10 @@ fn spawn_job_command_owned(
 
     let child = command.spawn()?;
     let pid = child.id();
-    let pgid = crate::job::ProcessGroupId(
-        i32::try_from(pid)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "pid exceeds i32"))?,
-    );
+    let pgid =
+        crate::job::ProcessGroupId(i32::try_from(pid).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "pid exceeds i32")
+        })?);
     crate::job::confirm_process_group(pid, pgid)?;
     Ok((
         crate::job::SpawnedJob {
@@ -1000,6 +996,53 @@ fn spawn_job_pipeline_owned(
         },
         children,
     ))
+}
+
+/// Replaces the current Unix process with `plan`. On success this never returns.
+/// The returned error is the `exec(2)` failure.
+#[cfg(unix)]
+pub fn replace_process(
+    plan: &spar_command::CommandPlan,
+    options: &ExecutionOptions,
+) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+
+    let resolved_plan = resolve_relative_redirection_paths(plan);
+    let plan = &resolved_plan;
+    let mut command = Command::new(&plan.program);
+    command.args(&plan.args);
+    if let Some(spar_command::WorkingDirectory::Path(path)) = &plan.cwd {
+        command.current_dir(path);
+    }
+    apply_environment(&mut command, plan, options);
+    match resolve_stdin(&plan.stdin) {
+        Ok(stdin) => {
+            command.stdin(stdin);
+        }
+        Err(error) => return error,
+    }
+    match resolve_stdio_pair(&plan.stdout, &plan.stderr, false, false) {
+        Ok((stdout, stderr, _)) => {
+            command.stdout(stdout);
+            command.stderr(stderr);
+        }
+        Err(error) => return error,
+    }
+    if let Err(error) = apply_ordered_redirections(&mut command, &plan.redirections) {
+        return error;
+    }
+    command.exec()
+}
+
+#[cfg(not(unix))]
+pub fn replace_process(
+    _plan: &spar_command::CommandPlan,
+    _options: &ExecutionOptions,
+) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "exec process replacement requires Unix",
+    )
 }
 
 #[cfg(test)]
@@ -1283,10 +1326,8 @@ mod tests {
 
     #[test]
     fn run_command_resolves_relative_redirects_against_cwd_override() {
-        let dir = std::env::temp_dir().join(format!(
-            "spar-process-cwd-redirect-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("spar-process-cwd-redirect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1660,49 +1701,4 @@ mod tests {
         assert_eq!(executor.commands, ["exit"]);
         assert!(outcome.success);
     }
-}
-
-/// Replaces the current Unix process with `plan`. On success this never returns.
-/// The returned error is the `exec(2)` failure.
-#[cfg(unix)]
-pub fn replace_process(
-    plan: &spar_command::CommandPlan,
-    options: &ExecutionOptions,
-) -> std::io::Error {
-    use std::os::unix::process::CommandExt;
-
-    let resolved_plan = resolve_relative_redirection_paths(plan);
-    let plan = &resolved_plan;
-    let mut command = Command::new(&plan.program);
-    command.args(&plan.args);
-    if let Some(spar_command::WorkingDirectory::Path(path)) = &plan.cwd {
-        command.current_dir(path);
-    }
-    apply_environment(&mut command, plan, options);
-    match resolve_stdin(&plan.stdin) {
-        Ok(stdin) => { command.stdin(stdin); }
-        Err(error) => return error,
-    }
-    match resolve_stdio_pair(&plan.stdout, &plan.stderr, false, false) {
-        Ok((stdout, stderr, _)) => {
-            command.stdout(stdout);
-            command.stderr(stderr);
-        }
-        Err(error) => return error,
-    }
-    if let Err(error) = apply_ordered_redirections(&mut command, &plan.redirections) {
-        return error;
-    }
-    command.exec()
-}
-
-#[cfg(not(unix))]
-pub fn replace_process(
-    _plan: &spar_command::CommandPlan,
-    _options: &ExecutionOptions,
-) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "exec process replacement requires Unix",
-    )
 }

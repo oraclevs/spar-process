@@ -49,9 +49,7 @@ pub fn set_terminal_foreground_pgid(fd: i32, pgid: ProcessGroupId) -> io::Result
         libc::sigemptyset(&mut blocked);
         libc::sigaddset(&mut blocked, libc::SIGTTOU);
     }
-    let mask_result = unsafe {
-        libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut previous)
-    };
+    let mask_result = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut previous) };
     if mask_result != 0 {
         return Err(io::Error::from_raw_os_error(mask_result));
     }
@@ -67,12 +65,9 @@ pub fn set_terminal_foreground_pgid(fd: i32, pgid: ProcessGroupId) -> io::Result
         }
     };
 
-    let restore_result = unsafe {
-        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut())
-    };
-    if let Err(error) = result {
-        return Err(error);
-    }
+    let restore_result =
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) };
+    result?;
     if restore_result != 0 {
         return Err(io::Error::from_raw_os_error(restore_result));
     }

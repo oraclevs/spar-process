@@ -318,22 +318,36 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn current_process_group_matches_libc() {
-        assert_eq!(current_process_group_id().unwrap().0, unsafe { libc::getpgrp() });
+        assert_eq!(current_process_group_id().unwrap().0, unsafe {
+            libc::getpgrp()
+        });
     }
 
     #[cfg(unix)]
     #[test]
     fn signal_process_can_interrupt_one_child() {
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         signal_process(child.id(), libc::SIGTERM).unwrap();
         let state = loop {
             if let Some(state) = wait_pid(child.id(), false).unwrap() {
-                if matches!(&state, WaitState::Exited { .. } | WaitState::Signaled { .. }) {
+                if matches!(
+                    &state,
+                    WaitState::Exited { .. } | WaitState::Signaled { .. }
+                ) {
                     break state;
                 }
             }
         };
-        assert!(matches!(state, WaitState::Signaled { signal: libc::SIGTERM, .. }));
+        assert!(matches!(
+            state,
+            WaitState::Signaled {
+                signal: libc::SIGTERM,
+                ..
+            }
+        ));
         let _ = child.try_wait();
     }
 
@@ -354,7 +368,10 @@ mod tests {
         }
         let terminal = loop {
             if let Some(state) = wait_pid(pid, false).unwrap() {
-                if matches!(&state, WaitState::Exited { .. } | WaitState::Signaled { .. }) {
+                if matches!(
+                    &state,
+                    WaitState::Exited { .. } | WaitState::Signaled { .. }
+                ) {
                     break state;
                 }
             }

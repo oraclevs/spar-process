@@ -40,10 +40,13 @@ pub fn get_limit(resource: LimitResource) -> std::io::Result<(u64, u64)> {
     if unsafe { libc::getrlimit(resource_id(resource), &mut value) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // `rlim_t` is narrower than u64 on some targets.
+    #[allow(clippy::unnecessary_cast)]
     Ok((value.rlim_cur as u64, value.rlim_max as u64))
 }
 
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // `rlim_t` is narrower than u64 on some targets
 pub fn set_soft_limit(resource: LimitResource, soft: u64) -> std::io::Result<()> {
     let (_, hard) = get_limit(resource)?;
     if soft > hard && hard != libc::RLIM_INFINITY as u64 {
@@ -63,4 +66,6 @@ pub fn set_soft_limit(resource: LimitResource, soft: u64) -> std::io::Result<()>
 }
 
 #[cfg(not(unix))]
-pub fn current_umask() -> u32 { 0 }
+pub fn current_umask() -> u32 {
+    0
+}

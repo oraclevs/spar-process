@@ -2,10 +2,12 @@
 name = "spar-process"
 version = "0.1.0"
 edition = "2021"
-publish = false
+license = "MIT"
+description = "Job control, terminal and system process helpers for the Spar toolchain"
+repository = "https://github.com/oraclevs/spar-process"
 
 [dependencies]
-spar-command = { path = "../spar-command" }
+spar-command = { path = "../spar-command", version = "0.1.0" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
