@@ -81,6 +81,14 @@ impl Job {
     }
 }
 
+impl Job {
+    /// Release the children without waiting: they keep running after this
+    /// handle is gone (the `disown` semantics).
+    pub fn detach(mut self) {
+        self.children.clear();
+    }
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         for mut child in self.children.drain(..) {
