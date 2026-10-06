@@ -18,6 +18,7 @@ fn bare(program: &str, args: &[&str]) -> spar_command::CommandPlan {
         stderr: None,
         redirections: vec![],
         background: false,
+        glob_args: Vec::new(),
     }
 }
 

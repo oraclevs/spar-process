@@ -535,6 +535,19 @@ pub(crate) fn resolve_stdin(
 pub(crate) fn resolve_relative_redirection_paths(
     plan: &spar_command::CommandPlan,
 ) -> spar_command::CommandPlan {
+    // Unquoted globs expand here, right before spawning, against the
+    // directory the command will run in (an earlier `cd` already happened).
+    let mut plan = plan.clone();
+    if !plan.glob_args.is_empty() {
+        let base = match &plan.cwd {
+            Some(spar_command::WorkingDirectory::Path(path)) => {
+                std::path::PathBuf::from(path)
+            }
+            None => std::env::current_dir().unwrap_or_default(),
+        };
+        plan.expand_globs(&base);
+    }
+    let plan = &plan;
     let Some(spar_command::WorkingDirectory::Path(cwd)) = &plan.cwd else {
         return plan.clone();
     };
@@ -1108,6 +1121,7 @@ mod tests {
             stderr: None,
             redirections: vec![],
             background: false,
+            glob_args: Vec::new(),
         }
     }
 
