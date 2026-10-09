@@ -540,9 +540,7 @@ pub(crate) fn resolve_relative_redirection_paths(
     let mut plan = plan.clone();
     if !plan.glob_args.is_empty() {
         let base = match &plan.cwd {
-            Some(spar_command::WorkingDirectory::Path(path)) => {
-                std::path::PathBuf::from(path)
-            }
+            Some(spar_command::WorkingDirectory::Path(path)) => std::path::PathBuf::from(path),
             None => std::env::current_dir().unwrap_or_default(),
         };
         plan.expand_globs(&base);
@@ -592,10 +590,70 @@ pub(crate) fn apply_environment(
     }
 }
 
+/// A command to a program an embedder asked to run later, in its own context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+static DEFERRED_PROGRAMS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+thread_local! {
+    // Per thread: a shell session evaluates on one thread, and sessions on
+    // other threads must not drain each other's calls.
+    static DEFERRED_QUEUE: std::cell::RefCell<Vec<DeferredCommand>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Registers program names that `run_command` queues instead of spawning.
+/// An embedder (a shell) uses this for its own builtins: a script function
+/// that calls one gets a successful, empty result, and the embedder runs the
+/// queued call afterwards with `take_deferred_commands`.
+pub fn add_deferred_programs(names: impl IntoIterator<Item = String>) {
+    let mut programs = DEFERRED_PROGRAMS.write().unwrap_or_else(|e| e.into_inner());
+    for name in names {
+        if !programs.contains(&name) {
+            programs.push(name);
+        }
+    }
+}
+
+/// Drains the commands this thread queued so far, in the order requested.
+pub fn take_deferred_commands() -> Vec<DeferredCommand> {
+    DEFERRED_QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+}
+
+fn defer_if_registered(plan: &spar_command::CommandPlan) -> Option<CommandOutput> {
+    let registered = DEFERRED_PROGRAMS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|name| name == &plan.program);
+    if !registered {
+        return None;
+    }
+    DEFERRED_QUEUE.with(|queue| {
+        queue.borrow_mut().push(DeferredCommand {
+            program: plan.program.clone(),
+            args: plan.args.clone(),
+        })
+    });
+    Some(CommandOutput {
+        status: ExitStatus { success: true, code: Some(0) },
+        stdout: None,
+        stderr: None,
+        pipeline_status: Some(PipelineStatus { code: 0, success: true, processes: vec![] }),
+    })
+}
+
 pub fn run_command(
     plan: &spar_command::CommandPlan,
     options: &ExecutionOptions,
 ) -> std::io::Result<CommandOutput> {
+    if let Some(mut output) = defer_if_registered(plan) {
+        output.stdout = options.capture_stdout.then(Vec::new);
+        output.stderr = options.capture_stderr.then(Vec::new);
+        return Ok(output);
+    }
     let resolved_plan = resolve_relative_redirection_paths(plan);
     let plan = &resolved_plan;
     let mut command = Command::new(&plan.program);
@@ -1069,6 +1127,30 @@ pub fn replace_process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_programs_are_queued_instead_of_spawned() {
+        let name = "spar-process-deferred-test-program";
+        // Without registration the program does not exist.
+        let error = run_command(&bare(name, &["a"]), &ExecutionOptions::default()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        add_deferred_programs([name.to_string()]);
+        let output = run_command(
+            &bare(name, &["append", "/tmp/x"]),
+            &ExecutionOptions { capture_stdout: true, capture_stderr: true, environment: None },
+        )
+        .unwrap();
+        assert!(output.status.success);
+        assert_eq!(output.stdout.as_deref(), Some(&[][..]));
+        let queued: Vec<_> = take_deferred_commands()
+            .into_iter()
+            .filter(|command| command.program == name)
+            .collect();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].args, ["append", "/tmp/x"]);
+        assert!(take_deferred_commands().iter().all(|command| command.program != name));
+    }
 
     #[test]
     fn structured_pipeline_result_keeps_each_process_status_and_raw_bytes() {
