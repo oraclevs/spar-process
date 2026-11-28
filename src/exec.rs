@@ -91,6 +91,26 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
+        if !self.children.is_empty() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while std::time::Instant::now() < deadline {
+                if self
+                    .children
+                    .iter_mut()
+                    .all(|child| child.try_wait().is_ok_and(|status| status.is_some()))
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if self
+                .children
+                .iter_mut()
+                .any(|child| !child.try_wait().is_ok_and(|status| status.is_some()))
+            {
+                let _ = self.kill();
+            }
+        }
         for mut child in self.children.drain(..) {
             let _ = child.wait();
         }
@@ -249,10 +269,12 @@ pub(crate) fn apply_ordered_redirections(
                         if opened < 0 {
                             return Err(std::io::Error::last_os_error());
                         }
-                        let duplicated = libc::dup2(opened, destination);
-                        libc::close(opened);
-                        if duplicated < 0 {
-                            return Err(std::io::Error::last_os_error());
+                        if opened != destination {
+                            let duplicated = libc::dup2(opened, destination);
+                            libc::close(opened);
+                            if duplicated < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
                         }
                     }
                 }
@@ -638,10 +660,17 @@ fn defer_if_registered(plan: &spar_command::CommandPlan) -> Option<CommandOutput
         })
     });
     Some(CommandOutput {
-        status: ExitStatus { success: true, code: Some(0) },
+        status: ExitStatus {
+            success: true,
+            code: Some(0),
+        },
         stdout: None,
         stderr: None,
-        pipeline_status: Some(PipelineStatus { code: 0, success: true, processes: vec![] }),
+        pipeline_status: Some(PipelineStatus {
+            code: 0,
+            success: true,
+            processes: vec![],
+        }),
     })
 }
 
@@ -1138,7 +1167,11 @@ mod tests {
         add_deferred_programs([name.to_string()]);
         let output = run_command(
             &bare(name, &["append", "/tmp/x"]),
-            &ExecutionOptions { capture_stdout: true, capture_stderr: true, environment: None },
+            &ExecutionOptions {
+                capture_stdout: true,
+                capture_stderr: true,
+                environment: None,
+            },
         )
         .unwrap();
         assert!(output.status.success);
@@ -1149,7 +1182,9 @@ mod tests {
             .collect();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].args, ["append", "/tmp/x"]);
-        assert!(take_deferred_commands().iter().all(|command| command.program != name));
+        assert!(take_deferred_commands()
+            .iter()
+            .all(|command| command.program != name));
     }
 
     #[test]
@@ -1190,6 +1225,14 @@ mod tests {
         let status = job.wait().unwrap();
         assert_eq!(status.code, 7);
         assert!(!status.success);
+    }
+
+    #[test]
+    fn dropping_unwaited_background_job_stops_it_promptly() {
+        let start = std::time::Instant::now();
+        let job = spawn_background(&bare("sleep", &["30"])).unwrap();
+        drop(job);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     fn bare(program: &str, args: &[&str]) -> spar_command::CommandPlan {
@@ -1234,6 +1277,42 @@ mod tests {
         .unwrap();
         assert_eq!(output.stdout.unwrap(), b"err");
         assert_eq!(std::fs::read(&path).unwrap(), b"out");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirection_keeps_fd_when_open_returns_the_destination() {
+        use std::os::unix::process::CommandExt;
+
+        let path = temp_path("same-fd.log");
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "printf err >&2"]);
+        unsafe {
+            command.pre_exec(|| {
+                libc::close(3);
+                Ok(())
+            });
+        }
+        apply_ordered_redirections(
+            &mut command,
+            &[
+                spar_command::OrderedRedirection {
+                    fd: 3,
+                    target: spar_command::Redirection::File {
+                        path: path.to_string_lossy().into_owned(),
+                        mode: spar_command::RedirectMode::Truncate,
+                    },
+                },
+                spar_command::OrderedRedirection {
+                    fd: 2,
+                    target: spar_command::Redirection::DuplicateFd(3),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(command.status().unwrap().success());
+        assert_eq!(std::fs::read(&path).unwrap(), b"err");
         let _ = std::fs::remove_file(path);
     }
 

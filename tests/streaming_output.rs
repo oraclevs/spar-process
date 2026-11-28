@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use spar_process::{
     stream_command, stream_command_with_stdin, stream_pipeline, stream_pipeline_with_stdin,
-    ProcessOutputChunk, StreamingOptions,
+    ChunkPoll, ProcessOutputChunk, StreamingOptions,
 };
 
 fn bare(program: &str, args: &[&str]) -> spar_command::CommandPlan {
@@ -239,4 +239,56 @@ fn writable_stdin_feeds_the_first_process_in_a_pipeline() {
     let result = stream.collect().unwrap();
     assert!(result.status.success);
     assert_eq!(result.stdout, b"SPAR\n");
+}
+
+#[test]
+fn poll_chunk_and_try_wait_are_nonblocking_and_keep_final_status() {
+    let plan = bare("sh", &["-c", "sleep 0.2; printf ready"]);
+    let mut stream = stream_command(&plan, &StreamingOptions::default()).unwrap();
+    assert_eq!(stream.poll_chunk().unwrap(), ChunkPoll::Pending);
+    assert!(stream.try_wait().unwrap().is_none());
+    assert_eq!(
+        stream.next_chunk().unwrap(),
+        Some(ProcessOutputChunk::Stdout(b"ready".to_vec()))
+    );
+    assert_eq!(stream.next_chunk().unwrap(), None);
+    assert_eq!(stream.poll_chunk().unwrap(), ChunkPoll::Eof);
+    let first = stream.wait().unwrap();
+    assert_eq!(stream.try_wait().unwrap(), Some(first.clone()));
+    assert_eq!(stream.wait().unwrap(), first);
+}
+
+#[test]
+fn wait_drains_a_full_bounded_queue_without_deadlock() {
+    let plan = bare("sh", &["-c", "yes x | head -c 200000"]);
+    let mut stream = stream_command(
+        &plan,
+        &StreamingOptions {
+            chunk_size: 32,
+            channel_capacity: 1,
+            ..StreamingOptions::default()
+        },
+    )
+    .unwrap();
+    let start = Instant::now();
+    assert!(stream.wait().unwrap().success);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn dropping_reaped_child_closes_descendant_output_pipe() {
+    let plan = bare("sh", &["-c", "sleep 30 & printf ready"]);
+    let mut stream = stream_command(&plan, &StreamingOptions::default()).unwrap();
+    assert_eq!(
+        stream.next_chunk().unwrap(),
+        Some(ProcessOutputChunk::Stdout(b"ready".to_vec()))
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stream.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(stream.try_wait().unwrap().is_some());
+    let started = Instant::now();
+    drop(stream);
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

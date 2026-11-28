@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use crate::exec::{self, ExecutionOptions, PipelineStatus, ProcessResult};
@@ -76,6 +76,14 @@ pub enum ProcessOutputChunk {
     Stderr(Vec<u8>),
 }
 
+/// Result of checking the output queue without blocking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkPoll {
+    Pending,
+    Chunk(ProcessOutputChunk),
+    Eof,
+}
+
 impl ProcessOutputChunk {
     pub fn bytes(&self) -> &[u8] {
         match self {
@@ -104,6 +112,7 @@ pub struct ProcessStream {
     receiver: Option<Receiver<io::Result<ProcessOutputChunk>>>,
     readers: Vec<JoinHandle<()>>,
     stdin: Option<ChildStdin>,
+    completed: Vec<Option<exec::ProcessStatus>>,
     status: Option<PipelineStatus>,
 }
 
@@ -130,6 +139,18 @@ impl ProcessStream {
         match receiver.recv() {
             Ok(result) => result.map(Some),
             Err(_) => Ok(None),
+        }
+    }
+
+    /// Checks for one output chunk without waiting for a process or pipe.
+    pub fn poll_chunk(&self) -> io::Result<ChunkPoll> {
+        let Some(receiver) = self.receiver.as_ref() else {
+            return Ok(ChunkPoll::Eof);
+        };
+        match receiver.try_recv() {
+            Ok(result) => result.map(ChunkPoll::Chunk),
+            Err(TryRecvError::Empty) => Ok(ChunkPoll::Pending),
+            Err(TryRecvError::Disconnected) => Ok(ChunkPoll::Eof),
         }
     }
 
@@ -160,35 +181,64 @@ impl ProcessStream {
 
     /// Requests graceful cancellation of the whole process group.
     pub fn cancel(&mut self) -> io::Result<()> {
-        if self.status.is_some() || self.children.is_empty() {
+        if self.children.is_empty()
+            || (self.status.is_some() && self.readers.iter().all(|reader| reader.is_finished()))
+        {
             return Ok(());
         }
         terminate_group(self.spawned.pgid, &mut self.children)
     }
 
+    /// Checks every child without blocking. Returns None while any child runs.
+    /// A child blocked by output backpressure remains running until its output
+    /// is consumed or `wait` discards it.
+    pub fn try_wait(&mut self) -> io::Result<Option<PipelineStatus>> {
+        if let Some(status) = &self.status {
+            return Ok(Some(status.clone()));
+        }
+        for (index, child) in self.children.iter_mut().enumerate() {
+            if self.completed[index].is_none() {
+                if let Some(raw_status) = child.try_wait()? {
+                    self.completed[index] = Some(exec::process_status(child.id(), raw_status));
+                }
+            }
+        }
+        if self.completed.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let statuses = self.completed.iter().flatten().cloned().collect();
+        let status = summarize_statuses(statuses)?;
+        self.status = Some(status.clone());
+        Ok(Some(status))
+    }
+
     /// Waits for every process and returns stable per-process status.
-    ///
-    /// A streaming caller should continue draining output while the process is
-    /// active; bounded output intentionally applies backpressure and a child
-    /// can therefore block if the consumer stops reading.
+    /// Unread output is consumed and discarded to prevent a full bounded queue
+    /// from deadlocking the child. Read with `next_chunk` first to retain it.
     pub fn wait(&mut self) -> io::Result<PipelineStatus> {
+        while self.next_chunk()?.is_some() {}
         if let Some(status) = &self.status {
             return Ok(status.clone());
         }
-        let mut statuses = Vec::with_capacity(self.children.len());
-        while let Some(mut child) = self.children.pop() {
-            let pid = child.id();
-            let raw_status = match child.wait() {
-                Ok(status) => status,
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error);
+        let mut failure = None;
+        for (index, child) in self.children.iter_mut().enumerate() {
+            if self.completed[index].is_none() {
+                match child.wait() {
+                    Ok(raw_status) => {
+                        self.completed[index] = Some(exec::process_status(child.id(), raw_status));
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
                 }
-            };
-            statuses.push(exec::process_status(pid, raw_status));
+            }
         }
-        statuses.reverse();
+        if let Some(error) = failure {
+            self.force_kill();
+            return Err(error);
+        }
+        let statuses = self.completed.iter().flatten().cloned().collect();
         let status = summarize_statuses(statuses)?;
         self.status = Some(status.clone());
         Ok(status)
@@ -231,11 +281,11 @@ impl Drop for ProcessStream {
         // Release the bounded receiver first so blocked reader threads can
         // leave immediately instead of holding pipe reads while cleanup waits.
         drop(self.receiver.take());
-        if self.status.is_none() {
+        if self.status.is_none() || self.readers.iter().any(|reader| !reader.is_finished()) {
             self.force_kill();
-            for mut child in self.children.drain(..) {
-                let _ = child.wait();
-            }
+        }
+        for mut child in self.children.drain(..) {
+            let _ = child.wait();
         }
         self.join_readers();
     }
@@ -352,6 +402,7 @@ fn stream_command_internal(
         receiver: Some(receiver),
         readers,
         stdin,
+        completed: vec![None],
         status: None,
     })
 }
@@ -516,6 +567,7 @@ fn stream_pipeline_internal(
         receiver: Some(receiver),
         readers,
         stdin: parent_stdin,
+        completed: vec![None; last_index + 1],
         status: None,
     })
 }
