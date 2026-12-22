@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: spar-process
+      - uses: actions/checkout@v4
+        with:
+          repository: oraclevs/spar-command
+          path: spar-command
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+        working-directory: spar-process
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: spar-process
+      - run: cargo test --locked
+        working-directory: spar-process
