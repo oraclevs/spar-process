@@ -389,6 +389,14 @@ fn unsupported_duplicate_fd(target: u32) -> std::io::Error {
     ))
 }
 
+#[cfg(not(unix))]
+fn unsupported_duplicate_fd(target: u32) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("DuplicateFd({target}) requires Unix"),
+    )
+}
+
 /// Creates a pipe this process manages by hand (rather than
 /// `Stdio::piped()`, whose read end std only wires up to
 /// `Child::stdout`/`stderr` for its *own* internally-created pipes) — used
@@ -507,6 +515,28 @@ pub(crate) fn resolve_stdio_pair(
             Ok((stdout_stdio, stderr_stdio, None))
         }
     }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn resolve_stdio_pair(
+    stdout_redir: &Option<spar_command::Redirection>,
+    stderr_redir: &Option<spar_command::Redirection>,
+    capture_stdout: bool,
+    capture_stderr: bool,
+) -> std::io::Result<ResolvedStdioPair> {
+    use spar_command::Redirection;
+
+    for redirection in [stdout_redir, stderr_redir] {
+        if let Some(Redirection::DuplicateFd(target)) = redirection {
+            return Err(unsupported_duplicate_fd(*target));
+        }
+    }
+
+    Ok((
+        resolve_redirection(stdout_redir, capture_stdout)?,
+        resolve_redirection(stderr_redir, capture_stderr)?,
+        None,
+    ))
 }
 
 fn resolve_redirection(
